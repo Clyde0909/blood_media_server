@@ -13,7 +13,7 @@ A self-hosted media server written in [Blood](https://github.com/anomalyco/blood
 - **Web upload/download** — Drag and drop, progress/speed display, unlimited size, and an **Erase all finished** button in the upload panel. Files stream from the browser to the server and are written to disk in chunks instead of being buffered in memory.
 - **Streaming playback** — Play original or encoded files with HTTP Range seeking, and download either variant.
 - **Job management** — Pending/processing/done/failed states with progress, plus cancel, retry, and result deletion. Processing jobs are reset to pending after a server restart.
-- **Optional password authentication** — Set `MEDIA_SERVER_PASSWORD` to require login (cookie or Bearer token).
+- **Optional password authentication** — Set or change the password from the Settings menu (salted SHA-256 hash stored in SQLite), or use `MEDIA_SERVER_PASSWORD` as an initial env fallback. Successful login stores an access hash in `localStorage` so the browser can skip password entry for a configurable duration (default 180 minutes).
 - **Dashboard i18n** — Korean, English, Spanish, and Japanese are supported; any other language falls back to English.
 
 ## Requirements
@@ -58,7 +58,7 @@ Open `http://<server-address>:8000` in a browser.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `MEDIA_DATA_DIR` | Uploaded originals, encoded outputs, and SQLite database | `./data` |
-| `MEDIA_SERVER_PASSWORD` | When set, login is required | none |
+| `MEDIA_SERVER_PASSWORD` | Optional env fallback password (a password set in Settings takes precedence) | none |
 | `HOST` | Bind address (`127.0.0.1`/`localhost` bind loopback; otherwise all interfaces) | `0.0.0.0` |
 | `PORT` | Listen port | `8000` |
 
@@ -94,7 +94,7 @@ server {
 3. **Video** — Uploading a video queues an encoding job with the default preset when auto-encoding is enabled. Click a card to play the original or an encoded variant, queue additional encodes, edit tags, download, or delete.
 4. **Comics** — Click `Read` on a `.zip`/`.cbz` card to open the reader. Use `←`/`→`, `PageUp`/`PageDown`, `Space`, or swipe on mobile to turn pages; `Esc` closes the reader.
 5. **Encoding jobs** — Check progress and cancel, retry, or delete results. Completed outputs can be played and downloaded from the detail view.
-6. **Settings** — Configure auto-encoding, the default preset, concurrent encodes (1–8), preset CRUD, and tags.
+6. **Settings** — Configure auto-encoding, the default preset, concurrent encodes (1–8), preset CRUD, tags, access password, and access duration (default 180 minutes). After login, the access hash is saved in browser `localStorage` and reused until the configured expiry.
 
 The preset `vertical resolution` keeps the source resolution when set to `0`, and otherwise scales the video down to at most that height while preserving aspect ratio (for example `720` → 720p, `480` → 480p). Output is H.264 (`yuv420p`) + AAC in an `.mp4` container with faststart for browser compatibility.
 
@@ -159,7 +159,8 @@ data/
 | --- | --- | --- |
 | `GET` | `/api/health` | Health check (`{"ok": true}`) |
 | `GET` | `/api/auth/status` | Whether a password is required and whether the request is authenticated |
-| `POST` | `/api/login` · `/api/logout` | Login / logout (when a password is configured) |
+| `POST` | `/api/login` · `/api/logout` | Login / logout (when a password is configured). Login returns `{token, expires_at}` and sets an auth cookie |
+| `POST/DELETE` | `/api/auth/password` | Set/change the access password (returns a fresh access hash/session) / remove the password |
 | `POST` | `/api/media/upload` | Streaming upload of the raw request body (`X-File-Name: encodeURIComponent(filename)`, optional `X-Folder-Id: root\|<id>`, no size limit; chunked bodies supported) |
 | `GET` | `/api/media?kind=&tag_id=&q=&folder_id=&sort=&order=&limit=&offset=` | List/filter/search media (`folder_id=root` or an id; omit to search all folders). `sort=created\|updated\|name\|size\|kind\|duration`, `order=asc\|desc` |
 | `GET/PATCH/DELETE` | `/api/media/{id}` | Detail / rename / delete |
@@ -181,7 +182,7 @@ data/
 | `PUT/POST` | `/api/media/{id}/tags` | Replace all tags (`{tag_ids:[...]}`) / attach a tag (`{tag_id}`) |
 | `DELETE` | `/api/media/{id}/tags/{tag_id}` | Detach a tag |
 | `GET/POST/PUT/DELETE` | `/api/presets` | Quality preset management (`/api/presets/{id}` for update/delete) |
-| `GET/PUT` | `/api/settings` | Auto-encoding, default preset, concurrency. Send `"default_preset_id": null` to clear the default preset |
+| `GET/PUT` | `/api/settings` | Auto-encoding, default preset, concurrency, and auth timeout (`auth_timeout_minutes`, 1–10080, default 180). Also returns `auth_enabled`. Send `"default_preset_id": null` to clear the default preset |
 | `GET/HEAD` | `/` and `/static/{file}` | Dashboard and static assets |
 
 ### curl examples

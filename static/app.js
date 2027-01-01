@@ -10,6 +10,47 @@ const t = (key, vars) => I18n.t(key, vars);
 const trError = (detail) => I18n.translateError(detail);
 const trPresetName = (name) => I18n.translatePresetName(name);
 
+const AUTH_HASH_KEY = 'media_server_access_hash';
+const AUTH_EXPIRES_KEY = 'media_server_access_expires';
+
+function getStoredAuth() {
+  try {
+    const hash = localStorage.getItem(AUTH_HASH_KEY);
+    if (!hash) return null;
+    const expiresAt = Number(localStorage.getItem(AUTH_EXPIRES_KEY) || '0');
+    if (!Number.isFinite(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) {
+      localStorage.removeItem(AUTH_HASH_KEY);
+      localStorage.removeItem(AUTH_EXPIRES_KEY);
+      return null;
+    }
+    return { hash, expiresAt };
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveStoredAuth(token, expiresAt) {
+  if (!token) return;
+  try {
+    localStorage.setItem(AUTH_HASH_KEY, token);
+    if (expiresAt) localStorage.setItem(AUTH_EXPIRES_KEY, String(expiresAt));
+    else localStorage.removeItem(AUTH_EXPIRES_KEY);
+  } catch (_) { /* storage unavailable */ }
+}
+
+function clearStoredAuth() {
+  try {
+    localStorage.removeItem(AUTH_HASH_KEY);
+    localStorage.removeItem(AUTH_EXPIRES_KEY);
+  } catch (_) { /* ignore */ }
+}
+
+function authHeaders() {
+  const auth = getStoredAuth();
+  if (!auth) return {};
+  return { Authorization: `Bearer ${auth.hash}` };
+}
+
 function esc(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
@@ -101,13 +142,17 @@ const state = {
  * API / 토스트
  * ============================================================ */
 async function api(path, opts = {}) {
-  const init = { method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'), headers: {} };
+  const init = {
+    method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
+    headers: { ...authHeaders() },
+  };
   if (opts.body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
   const res = await fetch(path, init);
   if (res.status === 401) {
+    clearStoredAuth();
     const err = new Error(t('auth.required'));
     err.isAuth = true;
     showLogin();
@@ -143,16 +188,31 @@ function toast(message, type = 'error') {
  * ============================================================ */
 async function checkAuthAndStart() {
   try {
-    const res = await fetch('/api/auth/status');
+    const res = await fetch('/api/auth/status', { headers: authHeaders() });
     const status = await res.json();
     state.authRequired = !!status.required;
     if (status.required && !status.authenticated) {
+      clearStoredAuth();
       showLogin();
     } else {
+      if (!status.required) clearStoredAuth();
       startApp();
     }
   } catch (e) {
     showLogin();
+  }
+}
+
+async function refreshAuthStatus() {
+  try {
+    const res = await fetch('/api/auth/status', { headers: authHeaders() });
+    const status = await res.json();
+    state.authRequired = !!status.required;
+    const logoutBtn = $('#logout-btn');
+    if (logoutBtn) logoutBtn.classList.toggle('hidden', !state.authRequired);
+    return status;
+  } catch (_) {
+    return null;
   }
 }
 
@@ -206,6 +266,11 @@ function bindLogin() {
       if (!res.ok) {
         setLoginError(data && data.detail ? { detail: data.detail } : { key: 'auth.loginFailed' });
         return;
+      }
+      if (data && data.token) {
+        saveStoredAuth(data.token, data.expires_at);
+      } else {
+        clearStoredAuth();
       }
       input.value = '';
       state.started = false;
@@ -1377,6 +1442,8 @@ function startUpload(u) {
   xhr.setRequestHeader('X-File-Name', encodeURIComponent(u.file.name));
   xhr.setRequestHeader('X-Folder-Id', u.folderId === null || u.folderId === undefined ? 'root' : String(u.folderId));
   xhr.setRequestHeader('Content-Type', u.file.type || 'application/octet-stream');
+  const auth = getStoredAuth();
+  if (auth) xhr.setRequestHeader('Authorization', `Bearer ${auth.hash}`);
   xhr.upload.onprogress = (e) => {
     if (!e.lengthComputable) return;
     u.loaded = e.loaded;
@@ -2178,6 +2245,31 @@ function renderSettings() {
     </div>
 
     <div class="settings-card">
+      <h2>${esc(t('settings.authTitle'))}</h2>
+      <p class="info-note" style="margin-bottom:12px;">
+        <span class="status-badge ${s.auth_enabled ? 'status-done' : 'status-cancelled'}">${esc(s.auth_enabled ? t('settings.authEnabled') : t('settings.authDisabled'))}</span>
+      </p>
+      <form id="auth-password-form">
+        <div class="row">
+          <label class="field">${esc(t('settings.authNewPassword'))}
+            <input id="auth-password" type="password" maxlength="200" autocomplete="new-password" placeholder="${esc(t('auth.newPasswordPlaceholder'))}">
+          </label>
+        </div>
+        <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn primary small" type="submit" id="auth-set-password">${esc(s.auth_enabled ? t('settings.authChangePassword') : t('settings.authSetPassword'))}</button>
+          ${s.auth_enabled ? `<button class="btn small danger" type="button" id="auth-clear-password">${esc(t('settings.authRemove'))}</button>` : ''}
+        </div>
+      </form>
+      <div class="row" style="margin-top:14px;">
+        <label class="field">${esc(t('settings.authTimeout'))}
+          <input id="auth-timeout" type="number" min="1" max="10080" value="${s.auth_timeout_minutes}">
+        </label>
+        <button class="btn small" type="button" id="auth-save-timeout">${esc(t('common.save'))}</button>
+      </div>
+      <p class="info-note" style="margin-top:10px;">${esc(t('settings.authTimeoutNote'))}</p>
+    </div>
+
+    <div class="settings-card">
       <h2>${esc(t('settings.serverInfo'))}</h2>
       <p class="info-note">
         ${t('settings.infoUpload')}<br>
@@ -2189,6 +2281,76 @@ function renderSettings() {
   </div>`;
 
   populateLanguageSelects();
+
+  // 비밀번호 / 접속 유지 시간 설정
+  $('#auth-password-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#auth-password');
+    const pwd = input.value;
+    if (!pwd) {
+      toast(t('error.passwordRequired'));
+      if (input) input.focus();
+      return;
+    }
+    const btn = $('#auth-set-password');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/auth/password', { method: 'POST', body: { password: pwd } });
+      if (res && res.token) saveStoredAuth(res.token, res.expires_at);
+      state.authRequired = true;
+      const logoutBtn = $('#logout-btn');
+      if (logoutBtn) logoutBtn.classList.remove('hidden');
+      input.value = '';
+      toast(t('settings.authSaved'), 'success');
+      await loadSettings();
+    } catch (err) {
+      if (!err.isAuth) toast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  const clearPwdBtn = $('#auth-clear-password');
+  if (clearPwdBtn) {
+    clearPwdBtn.addEventListener('click', async () => {
+      if (!confirm(t('settings.authRemoveConfirm'))) return;
+      try {
+        await api('/api/auth/password', { method: 'DELETE' });
+        clearStoredAuth();
+        const status = await refreshAuthStatus();
+        if (status && status.required && !status.authenticated) {
+          showLogin();
+          return;
+        }
+        toast(t('settings.authRemoved'), 'success');
+        await loadSettings();
+      } catch (err) {
+        if (!err.isAuth) toast(err.message);
+      }
+    });
+  }
+
+  $('#auth-save-timeout').addEventListener('click', async () => {
+    const input = $('#auth-timeout');
+    const val = Number(input.value);
+    if (!Number.isInteger(val) || val < 1 || val > 10080) {
+      toast(t('error.timeoutRange'));
+      if (input) input.focus();
+      return;
+    }
+    const btn = $('#auth-save-timeout');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/settings', { method: 'PUT', body: { auth_timeout_minutes: val } });
+      state.settings = res;
+      toast(t('settings.authTimeoutSaved'), 'success');
+      renderSettings();
+    } catch (err) {
+      if (!err.isAuth) toast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 
   // 이벤트 바인딩
   $('#set-save').addEventListener('click', async () => {
@@ -2650,8 +2812,9 @@ function bindGlobalEvents() {
   // 로그아웃
   $('#logout-btn').addEventListener('click', async () => {
     try {
-      await fetch('/api/logout', { method: 'POST' });
+      await fetch('/api/logout', { method: 'POST', headers: authHeaders() });
     } catch { /* ignore */ }
+    clearStoredAuth();
     location.reload();
   });
 

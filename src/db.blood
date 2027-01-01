@@ -97,6 +97,7 @@ pub struct SettingsData {
     pub auto_transcode: bool,
     pub default_preset_id: Option<i64>,
     pub transcode_concurrency: i64,
+    pub auth_timeout_minutes: i64,
 }
 
 pub struct MediaQuery {
@@ -221,6 +222,9 @@ pub fn init_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql.exec(
         "INSERT OR IGNORE INTO settings(key, value) VALUES ('transcode_concurrency', '1')", [],
     )?
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES ('auth_timeout_minutes', '180')", [],
+    )?
     let has_default = sql.scalar_opt<str>(
         "SELECT value FROM settings WHERE key = 'default_preset_id'", [],
     )?
@@ -266,10 +270,14 @@ pub fn get_settings() -> SettingsData needs { sql.Db } fails { sql.Error } {
     let raw_conc = get_setting("transcode_concurrency")? ?? "1"
     let mut_conc = parse_i64_or(raw_conc, 1i64)
     let conc = std.num.clamp(mut_conc, 1i64, 8i64)
+    let raw_timeout = get_setting("auth_timeout_minutes")? ?? "180"
+    let mut_timeout = parse_i64_or(raw_timeout, 180i64)
+    let timeout_min = std.num.clamp(mut_timeout, 1i64, 10080i64)
     SettingsData {
         auto_transcode: auto == "1",
         default_preset_id: default_id,
         transcode_concurrency: conc,
+        auth_timeout_minutes: timeout_min,
     }
 }
 
@@ -729,6 +737,10 @@ pub fn valid_session(token: str) -> bool needs { sql.Db, std.sys.Clock } fails {
 
 pub fn delete_session(token: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM sessions WHERE token = ?", [sql.text(token)])?
+}
+
+pub fn delete_all_sessions() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM sessions", [])?
 }
 
 pub fn now_epoch() -> i64  needs {  std.sys.Clock  }{

@@ -22,6 +22,7 @@ pub struct AuthStatusOut {
 @derive(std.Json)
 pub struct LoginOut {
     pub token: Option<str>,
+    pub expires_at: Option<i64>,
 }
 
 @derive(std.Json)
@@ -62,6 +63,8 @@ pub struct SettingsOut {
     pub auto_transcode: bool,
     pub default_preset_id: Option<i64>,
     pub transcode_concurrency: i64,
+    pub auth_enabled: bool,
+    pub auth_timeout_minutes: i64,
     pub presets: Vec<PresetOut>,
 }
 
@@ -158,6 +161,11 @@ struct LoginBody {
 }
 
 @derive(std.Json)
+struct PasswordBody {
+    password: str,
+}
+
+@derive(std.Json)
 struct RenameBody {
     name: str,
 }
@@ -211,6 +219,7 @@ struct SettingsBody {
     auto_transcode: Option<bool>,
     default_preset_id: Option<i64>,
     transcode_concurrency: Option<i64>,
+    auth_timeout_minutes: Option<i64>,
 }
 
 // ---------------------------------------------------------------- response helpers
@@ -338,17 +347,20 @@ fn media_detail(id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<Co
     .Some(out)
 }
 
-fn settings_out() -> SettingsOut needs { sql.Db } fails { sql.Error } {
+fn settings_out(password: str) -> SettingsOut needs { sql.Db } fails { sql.Error } {
     let s = get_settings()?
     let raw = list_presets()?
     let presets: Vec<PresetOut> = []
     for i in 0..raw.len() {
         presets.push(to_preset_out(raw[i].clone()))
     }
+    let auth_enabled = effective_auth_required(password)?
     SettingsOut {
         auto_transcode: s.auto_transcode,
         default_preset_id: s.default_preset_id,
         transcode_concurrency: s.transcode_concurrency,
+        auth_enabled,
+        auth_timeout_minutes: s.auth_timeout_minutes,
         presets,
     }
 }
@@ -376,8 +388,31 @@ fn request_authenticated(req: HttpRequest) -> bool needs { sql.Db, std.sys.Clock
     false
 }
 
-fn auth_required(password: str) -> bool {
+fn hash_password(salt: str, password: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("${salt}:${password}"))
+}
+
+fn db_auth_hash() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match get_setting("auth_password_hash")? {
+        .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn effective_auth_required(password: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if db_auth_hash()? is .Some(_) { return true }
     password.len() > 0u64
+}
+
+fn verify_password(env_password: str, candidate: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if db_auth_hash()? is .Some(stored) {
+        let salt = get_setting("auth_password_salt")? ?? ""
+        return hash_password(salt, candidate) == stored
+    }
+    if env_password.len() > 0u64 {
+        return candidate == env_password
+    }
+    true
 }
 
 // ---------------------------------------------------------------- static files
@@ -1109,7 +1144,7 @@ fn handle_delete_preset(preset_id: i64) -> HttpResponse needs { sql.Db } fails {
     ok_response()
 }
 
-fn handle_update_settings(body: Vec<u8>) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+fn handle_update_settings(body: Vec<u8>, password: str) -> HttpResponse needs { sql.Db } fails { sql.Error } {
     let raw = request_body_text(body.clone())
     let parsed: SettingsBody = match decode_body<SettingsBody>(body) {
         .Some(v) => v,
@@ -1118,6 +1153,11 @@ fn handle_update_settings(body: Vec<u8>) -> HttpResponse needs { sql.Db } fails 
     let clear_default = has_null_default(raw)
     if parsed.transcode_concurrency is .Some(conc) {
         if conc < 1i64 || conc > 8i64 { return error_response(400u16, "동시 인코딩 수는 1~8 사이여야 합니다") }
+    }
+    if parsed.auth_timeout_minutes is .Some(minutes) {
+        if minutes < 1i64 || minutes > 10080i64 {
+            return error_response(400u16, "접속 유지 시간은 1~10080분(7일) 사이여야 합니다")
+        }
     }
     if !clear_default && parsed.default_preset_id is .Some(pid) {
         if get_preset(pid)?.is_none() { return error_response(404u16, "존재하지 않는 프리셋입니다") }
@@ -1128,12 +1168,15 @@ fn handle_update_settings(body: Vec<u8>) -> HttpResponse needs { sql.Db } fails 
     if parsed.transcode_concurrency is .Some(conc) {
         set_setting("transcode_concurrency", "${conc}")?
     }
+    if parsed.auth_timeout_minutes is .Some(minutes) {
+        set_setting("auth_timeout_minutes", "${minutes}")?
+    }
     if clear_default {
         set_setting("default_preset_id", "")?
     } else if parsed.default_preset_id is .Some(pid) {
         set_setting("default_preset_id", "${pid}")?
     }
-    json_response(200u16, settings_out()?)
+    json_response(200u16, settings_out(password)?)
 }
 
 // ---------------------------------------------------------------- auth handlers
@@ -1143,17 +1186,19 @@ fn handle_login(body: Vec<u8>, password: str) -> HttpResponse needs { sql.Db, st
         .Some(v) => v,
         .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
     }
-    if !auth_required(password) {
-        return json_response(200u16, LoginOut { token: .None })
+    if !effective_auth_required(password)? {
+        return json_response(200u16, LoginOut { token: .None, expires_at: .None })
     }
-    if parsed.password != password {
+    if !verify_password(password, parsed.password.clone())? {
         return error_response(401u16, "비밀번호가 올바르지 않습니다")
     }
+    let timeout_min = get_settings()?.auth_timeout_minutes
     let token = random_hex(32u64)
-    let expires = now_epoch() + 60i64 * 60i64 * 24i64 * 30i64
+    let expires = now_epoch() + timeout_min * 60i64
     create_session(token.clone(), expires)?
-    let resp = json_response(200u16, LoginOut { token: .Some(token.clone()) })
-    let cookie = "ms_auth=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+    let resp = json_response(200u16, LoginOut { token: .Some(token.clone()), expires_at: .Some(expires) })
+    let max_age = timeout_min * 60i64
+    let cookie = "ms_auth=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age}"
     with_header(move resp, "Set-Cookie", cookie)
 }
 
@@ -1161,14 +1206,48 @@ fn handle_logout(req: HttpRequest) -> HttpResponse needs { sql.Db, std.sys.Clock
     if cookie_value(header(req, "cookie"), "ms_auth") is .Some(tok) {
         delete_session(tok)?
     }
+    if bearer_token(req) is .Some(tok) {
+        delete_session(tok)?
+    }
     let resp = ok_response()
     with_header(move resp, "Set-Cookie", "ms_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
 }
 
 fn handle_auth_status(req: HttpRequest, password: str) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let required = auth_required(password)
+    let required = effective_auth_required(password)?
     let authenticated = if !required { true } else { request_authenticated(req)? }
     json_response(200u16, AuthStatusOut { required, authenticated })
+}
+
+fn handle_set_password(body: Vec<u8>) -> HttpResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let parsed: PasswordBody = match decode_body<PasswordBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let pwd = parsed.password.clone()
+    if pwd.len() == 0u64 { return error_response(400u16, "비밀번호를 입력하세요") }
+    if pwd.len() > 200u64 { return error_response(400u16, "비밀번호는 200자 이하여야 합니다") }
+    let salt = random_hex(16u64)
+    let hash = hash_password(salt.clone(), pwd)
+    set_setting("auth_password_salt", salt)?
+    set_setting("auth_password_hash", hash)?
+    delete_all_sessions()?
+    let timeout_min = get_settings()?.auth_timeout_minutes
+    let token = random_hex(32u64)
+    let expires = now_epoch() + timeout_min * 60i64
+    create_session(token.clone(), expires)?
+    let resp = json_response(200u16, LoginOut { token: .Some(token.clone()), expires_at: .Some(expires) })
+    let max_age = timeout_min * 60i64
+    let cookie = "ms_auth=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age}"
+    with_header(move resp, "Set-Cookie", cookie)
+}
+
+fn handle_clear_password() -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    set_setting("auth_password_hash", "")?
+    set_setting("auth_password_salt", "")?
+    delete_all_sessions()?
+    let resp = json_response(200u16, LoginOut { token: .None, expires_at: .None })
+    with_header(move resp, "Set-Cookie", "ms_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
 }
 
 // ---------------------------------------------------------------- routing
@@ -1212,7 +1291,7 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     if is_api {
         let public = req.path == "/api/health" || req.path == "/api/auth/status"
             || req.path == "/api/login" || req.path == "/api/logout"
-        if !public && auth_required(password) && !request_authenticated(req)? {
+        if !public && effective_auth_required(password)? && !request_authenticated(req)? {
             return error_response(401u16, "인증이 필요합니다")
         }
     }
@@ -1251,6 +1330,16 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     }
     if req.path == "/api/logout" && req.method == "POST" {
         return handle_logout(req)?
+    }
+    if req.path == "/api/auth/password" {
+        if req.method == "POST" {
+            let body = req.body.clone()
+            return handle_set_password(body)?
+        }
+        if req.method == "DELETE" {
+            return handle_clear_password()?
+        }
+        return error_response(405u16, "Method Not Allowed")
     }
     if is_upload {
         return handle_upload(mut reader, mut req, fd, data_dir, cache)?
@@ -1420,10 +1509,10 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
 
     // /api/settings
     if segs.len() == 2u64 && segs[1] == "settings" {
-        if req.method == "GET" { return json_response(200u16, settings_out()?) }
+        if req.method == "GET" { return json_response(200u16, settings_out(password)?) }
         if req.method == "PUT" {
             let body = req.body.clone()
-            return handle_update_settings(body)?
+            return handle_update_settings(body, password)?
         }
         return error_response(404u16, "Not Found")
     }
