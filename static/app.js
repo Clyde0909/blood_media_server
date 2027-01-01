@@ -90,6 +90,9 @@ const state = {
   dragPayload: null,
   contextActions: [],
   uploadTargetFolderId: undefined,
+  selection: new Set(),
+  selectionAnchor: null,
+  pickerResolve: null,
 };
 
 /* ============================================================
@@ -269,7 +272,7 @@ function folderSubtreeIds(rootId) {
 }
 
 function folderCardHtml(f) {
-  return `<div class="folder-card" data-folder-id="${f.id}" draggable="true">
+  return `<div class="folder-card selectable" data-folder-id="${f.id}" data-select-key="folder:${f.id}" draggable="true">
     <div class="folder-icon">▰</div>
     <div class="folder-body">
       <div class="folder-name" title="${esc(f.name)}">${esc(f.name)}</div>
@@ -296,6 +299,7 @@ function renderFolders() {
   const items = childFolders(state.currentFolderId);
   grid.innerHTML = items.map(folderCardHtml).join('');
   grid.classList.toggle('hidden', items.length === 0);
+  updateSelectionUi();
 }
 
 function renderFolderArea() {
@@ -321,6 +325,7 @@ function setCurrentFolder(id) {
   const next = id === null || id === undefined || id === '' ? null : Number(id);
   if (next === state.currentFolderId) return;
   state.currentFolderId = next;
+  clearSelection();
   closeContextMenu();
   renderFolderArea();
   loadMedia(true);
@@ -332,6 +337,265 @@ async function refreshMediaArea() {
   else if (state.view === 'comics') await loadComics(true);
 }
 
+
+
+/* ============================================================
+ * 다중 선택 (클릭 / Shift+클릭 / Ctrl+클릭 / 드래그 박스)
+ * ============================================================ */
+function selectionPayload() {
+  const mediaIds = [];
+  const folderIds = [];
+  for (const key of state.selection) {
+    const sep = key.indexOf(':');
+    if (sep <= 0) continue;
+    const kind = key.slice(0, sep);
+    const id = Number(key.slice(sep + 1));
+    if (!Number.isFinite(id)) continue;
+    if (kind === 'media') mediaIds.push(id);
+    else if (kind === 'folder') folderIds.push(id);
+  }
+  return { mediaIds, folderIds };
+}
+
+function clearSelection() {
+  state.selection = new Set();
+  state.selectionAnchor = null;
+  updateSelectionUi();
+}
+
+function setSelectionOnly(keys) {
+  state.selection = new Set(keys);
+  updateSelectionUi();
+}
+
+function updateSelectionUi() {
+  $$('.selectable').forEach((el) => {
+    const key = el.dataset.selectKey;
+    el.classList.toggle('selected', !!key && state.selection.has(key));
+  });
+  const bar = $('#selection-bar');
+  if (!bar) return;
+  const count = state.selection.size;
+  const visible = state.started && (state.view === 'media' || state.view === 'comics') && count > 0;
+  bar.classList.toggle('hidden', !visible);
+  const countEl = $('#selection-count');
+  if (countEl) countEl.textContent = visible ? t('selection.count', { count }) : '';
+  const moveBtn = $('#selection-move');
+  if (moveBtn) moveBtn.disabled = count === 0;
+  const deleteBtn = $('#selection-delete');
+  if (deleteBtn) deleteBtn.disabled = count === 0;
+}
+
+function handleSelectionClick(kind, id, e, container) {
+  const key = `${kind}:${id}`;
+  const multi = e.ctrlKey || e.metaKey;
+  if (e.shiftKey && state.selectionAnchor && state.selectionAnchor.container === container.id) {
+    const keys = Array.from(container.querySelectorAll('.selectable'))
+      .map((el) => el.dataset.selectKey)
+      .filter(Boolean);
+    const anchorIdx = keys.indexOf(state.selectionAnchor.key);
+    const clickIdx = keys.indexOf(key);
+    if (anchorIdx !== -1 && clickIdx !== -1) {
+      if (!multi) state.selection = new Set();
+      const start = Math.min(anchorIdx, clickIdx);
+      const end = Math.max(anchorIdx, clickIdx);
+      for (let i = start; i <= end; i++) state.selection.add(keys[i]);
+      updateSelectionUi();
+      return;
+    }
+  }
+  if (multi) {
+    if (state.selection.has(key)) state.selection.delete(key);
+    else state.selection.add(key);
+    state.selectionAnchor = { key, container: container.id };
+  } else {
+    state.selection = new Set([key]);
+    state.selectionAnchor = { key, container: container.id };
+  }
+  updateSelectionUi();
+}
+
+function startSelectionDrag(kind, id, e, containerId) {
+  const key = `${kind}:${id}`;
+  if (!state.selection.has(key)) {
+    state.selection = new Set([key]);
+    state.selectionAnchor = { key, container: containerId };
+    updateSelectionUi();
+  }
+  const payload = selectionPayload();
+  state.dragPayload = payload;
+  try {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', JSON.stringify(payload));
+  } catch { /* ignore */ }
+}
+
+function selectionContextMenu(x, y) {
+  openContextMenu(x, y, [
+    { header: t('selection.count', { count: state.selection.size }) },
+    { icon: '➜', label: t('folders.moveTo'), action: () => openSelectionMovePicker() },
+    { icon: '✕', label: t('common.delete'), danger: true, action: () => deleteSelection() },
+    { separator: true },
+    { icon: '○', label: t('selection.clear'), action: () => clearSelection() },
+  ]);
+}
+
+async function moveSelectionToFolder(payload, targetFolderId) {
+  const target = targetFolderId ?? null;
+  let moved = 0;
+  let failed = 0;
+  let lastError = null;
+  for (const fid of payload.folderIds) {
+    if (fid === target) continue;
+    if (target !== null && folderSubtreeIds(fid).includes(target)) {
+      failed++;
+      lastError = t('error.folderMoveInvalid');
+      continue;
+    }
+    const f = folderById(fid);
+    if (f && (f.parent_id ?? null) === target) continue;
+    try {
+      await api(`/api/folders/${fid}/move`, { method: 'POST', body: { parent_id: target } });
+      moved++;
+    } catch (e) {
+      if (e.isAuth) { clearSelection(); return; }
+      failed++;
+      lastError = e.message;
+    }
+  }
+  for (const mid of payload.mediaIds) {
+    const m = findMedia(mid);
+    if (m && (m.folder_id ?? null) === target) continue;
+    try {
+      await api(`/api/media/${mid}/move`, { method: 'POST', body: { folder_id: target } });
+      moved++;
+    } catch (e) {
+      if (e.isAuth) { clearSelection(); return; }
+      failed++;
+      lastError = e.message;
+    }
+  }
+  if (moved === 0 && failed === 0) return;
+  if (moved > 0) toast(t('folders.moved'), 'success');
+  if (failed > 0 && lastError) toast(lastError);
+  clearSelection();
+  await refreshMediaArea();
+}
+
+async function openSelectionMovePicker() {
+  const payload = selectionPayload();
+  if (!payload.mediaIds.length && !payload.folderIds.length) return;
+  const currentLocations = [];
+  const invalidIds = new Set();
+  for (const fid of payload.folderIds) {
+    const f = folderById(fid);
+    if (f) currentLocations.push(f.parent_id ?? null);
+    for (const id of folderSubtreeIds(fid)) invalidIds.add(id);
+  }
+  for (const mid of payload.mediaIds) {
+    const m = findMedia(mid);
+    if (m) currentLocations.push(m.folder_id ?? null);
+  }
+  const targetId = await pickMoveTarget({ currentLocations, invalidIds });
+  if (targetId === undefined) return;
+  await moveSelectionToFolder(payload, targetId);
+}
+
+async function deleteSelection() {
+  const payload = selectionPayload();
+  const count = payload.mediaIds.length + payload.folderIds.length;
+  if (!count) return;
+  if (!confirm(t('selection.deleteConfirm', { count }))) return;
+  let deleted = 0;
+  let failed = 0;
+  let lastError = null;
+  for (const mid of payload.mediaIds) {
+    try {
+      await api(`/api/media/${mid}`, { method: 'DELETE' });
+      deleted++;
+    } catch (e) {
+      if (e.isAuth) { clearSelection(); return; }
+      if (e.status !== 404) { failed++; lastError = e.message; }
+    }
+  }
+  for (const fid of payload.folderIds) {
+    const f = folderById(fid);
+    const subtree = new Set(folderSubtreeIds(fid));
+    const parentId = f ? (f.parent_id ?? null) : null;
+    try {
+      await api(`/api/folders/${fid}`, { method: 'DELETE' });
+      deleted++;
+      if (state.currentFolderId !== null && subtree.has(state.currentFolderId)) {
+        state.currentFolderId = parentId;
+      }
+    } catch (e) {
+      if (e.isAuth) { clearSelection(); return; }
+      if (e.status !== 404) { failed++; lastError = e.message; }
+    }
+  }
+  if (deleted > 0) toast(t('selection.deleted'), 'success');
+  if (failed > 0 && lastError) toast(lastError);
+  clearSelection();
+  refreshTags();
+  await refreshMediaArea();
+  poll();
+}
+
+function beginMarquee(e, container) {
+  if (e.button !== 0) return;
+  if (e.target.closest('.card, .folder-card, button, a, input, select, textarea, .upload-panel, .filters, .folder-bar, .selection-bar')) return;
+  e.preventDefault();
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const baseSelection = (e.ctrlKey || e.metaKey) ? new Set(state.selection) : new Set();
+  let moved = false;
+  const box = document.createElement('div');
+  box.className = 'marquee-box';
+  box.style.display = 'none';
+  document.body.appendChild(box);
+
+  function onMove(ev) {
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    if (!moved && Math.abs(dx) + Math.abs(dy) > 4) moved = true;
+    if (!moved) return;
+    const left = Math.min(startX, ev.clientX);
+    const top = Math.min(startY, ev.clientY);
+    const width = Math.abs(ev.clientX - startX);
+    const height = Math.abs(ev.clientY - startY);
+    box.style.display = 'block';
+    box.style.left = `${left}px`;
+    box.style.top = `${top}px`;
+    box.style.width = `${width}px`;
+    box.style.height = `${height}px`;
+    const next = new Set(baseSelection);
+    container.querySelectorAll('.selectable').forEach((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.left < left + width && r.right > left && r.top < top + height && r.bottom > top) {
+        const key = el.dataset.selectKey;
+        if (key) next.add(key);
+      }
+    });
+    state.selection = next;
+    updateSelectionUi();
+  }
+
+  function onUp(ev) {
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('mouseup', onUp, true);
+    box.remove();
+    if (!moved) {
+      if (!(ev.ctrlKey || ev.metaKey)) clearSelection();
+      return;
+    }
+    const first = container.querySelector('.selectable.selected');
+    if (first) state.selectionAnchor = { key: first.dataset.selectKey, container: container.id };
+    updateSelectionUi();
+  }
+
+  document.addEventListener('mousemove', onMove, true);
+  document.addEventListener('mouseup', onUp, true);
+}
 
 function promptNameModal(opts) {
   return new Promise((resolve) => {
@@ -537,28 +801,12 @@ async function deleteFolderAction(folder) {
 
 async function handleInternalDrop(payload, targetFolderId) {
   if (!payload) return;
-  try {
-    if (payload.type === 'media') {
-      const m = findMedia(payload.id);
-      if (m && (m.folder_id ?? null) === (targetFolderId ?? null)) return;
-      await api(`/api/media/${payload.id}/move`, { method: 'POST', body: { folder_id: targetFolderId ?? null } });
-      toast(t('folders.moved'), 'success');
-      await refreshMediaArea();
-    } else if (payload.type === 'folder') {
-      if (targetFolderId === payload.id) return;
-      if (targetFolderId !== null && folderSubtreeIds(payload.id).includes(targetFolderId)) {
-        toast(t('error.folderMoveInvalid'));
-        return;
-      }
-      const f = folderById(payload.id);
-      if (f && (f.parent_id ?? null) === (targetFolderId ?? null)) return;
-      await api(`/api/folders/${payload.id}/move`, { method: 'POST', body: { parent_id: targetFolderId ?? null } });
-      toast(t('folders.moved'), 'success');
-      await refreshMediaArea();
-    }
-  } catch (e) {
-    if (!e.isAuth) toast(e.message);
-  }
+  const mediaIds = payload.mediaIds ? payload.mediaIds.slice() : [];
+  const folderIds = payload.folderIds ? payload.folderIds.slice() : [];
+  if (payload.type === 'media') mediaIds.push(payload.id);
+  if (payload.type === 'folder') folderIds.push(payload.id);
+  if (!mediaIds.length && !folderIds.length) return;
+  await moveSelectionToFolder({ mediaIds, folderIds }, targetFolderId);
 }
 
 /* ---------- 커스텀 우클릭 메뉴 ---------- */
@@ -576,6 +824,7 @@ function openContextMenu(x, y, items) {
   state.contextActions = items;
   menu.innerHTML = items.map((item, idx) => {
     if (item.separator) return '<div class="cm-sep"></div>';
+    if (item.header) return `<div class="cm-header">${esc(item.header)}</div>`;
     return `<button class="cm-item ${item.danger ? 'danger' : ''}" data-cm-idx="${idx}">${item.icon ? `<span class="cm-icon">${item.icon}</span>` : ''}<span>${esc(item.label)}</span></button>`;
   }).join('');
   menu.classList.remove('hidden');
@@ -626,31 +875,36 @@ function backgroundContextMenu(x, y) {
 }
 
 /* ---------- 이동 대상 폴더 선택 ---------- */
-function closeMovePicker() {
+function closeMovePicker(result) {
   const root = $('#picker-root');
   if (root) root.innerHTML = '';
+  if (state.pickerResolve) {
+    const resolve = state.pickerResolve;
+    state.pickerResolve = null;
+    resolve(result);
+  }
 }
 
-async function openMovePicker(kind, item) {
+async function pickMoveTarget(opts) {
   try {
     await loadFolders();
   } catch (e) {
     if (!e.isAuth) toast(e.message);
-    return;
+    return undefined;
   }
-  const currentLocation = kind === 'media' ? (item.folder_id ?? null) : (item.parent_id ?? null);
-  const invalidIds = new Set();
-  if (kind === 'folder') {
-    for (const id of folderSubtreeIds(item.id)) invalidIds.add(id);
-  }
+  const currentLocations = opts.currentLocations || [];
+  const invalidIds = opts.invalidIds || new Set();
+  const single = currentLocations.length === 1;
+  const currentLocation = single ? currentLocations[0] : undefined;
+  const allAtRoot = currentLocations.length > 0 && currentLocations.every((x) => x === null);
   const sorted = state.folders.slice().sort((a, b) =>
     folderPathLabel(a.id).localeCompare(folderPathLabel(b.id), undefined, { numeric: true, sensitivity: 'base' })
   );
-  let listHtml = `<button class="picker-item" data-move-target="" ${currentLocation === null ? 'disabled' : ''}>
+  let listHtml = `<button class="picker-item" data-move-target="" ${allAtRoot ? 'disabled' : ''}>
     <span class="picker-icon">▰</span><span>${esc(t('folders.root'))}</span>
   </button>`;
   for (const f of sorted) {
-    const disabled = invalidIds.has(f.id) || f.id === currentLocation;
+    const disabled = invalidIds.has(f.id) || (single && f.id === currentLocation);
     listHtml += `<button class="picker-item" data-move-target="${f.id}" ${disabled ? 'disabled' : ''}>
       <span class="picker-icon">▰</span><span>${esc(folderPathLabel(f.id))}</span>
     </button>`;
@@ -665,29 +919,41 @@ async function openMovePicker(kind, item) {
       <div class="picker-list">${listHtml}</div>
     </div>
   </div>`;
-  $('#picker-backdrop').addEventListener('click', (e) => {
-    if (e.target.id === 'picker-backdrop') closeMovePicker();
-  });
-  $('#picker-close').addEventListener('click', closeMovePicker);
-  $$('[data-move-target]', root).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      if (btn.disabled) return;
-      const raw = btn.dataset.moveTarget;
-      const targetId = raw === '' ? null : Number(raw);
-      closeMovePicker();
-      try {
-        if (kind === 'media') {
-          await api(`/api/media/${item.id}/move`, { method: 'POST', body: { folder_id: targetId } });
-        } else {
-          await api(`/api/folders/${item.id}/move`, { method: 'POST', body: { parent_id: targetId } });
-        }
-        toast(t('folders.moved'), 'success');
-        await refreshMediaArea();
-      } catch (e) {
-        if (!e.isAuth) toast(e.message);
-      }
+  return await new Promise((resolve) => {
+    state.pickerResolve = resolve;
+    $('#picker-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'picker-backdrop') closeMovePicker();
+    });
+    $('#picker-close').addEventListener('click', () => closeMovePicker());
+    $$('[data-move-target]', root).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const raw = btn.dataset.moveTarget;
+        closeMovePicker(raw === '' ? null : Number(raw));
+      });
     });
   });
+}
+
+async function openMovePicker(kind, item) {
+  const currentLocation = kind === 'media' ? (item.folder_id ?? null) : (item.parent_id ?? null);
+  const invalidIds = new Set();
+  if (kind === 'folder') {
+    for (const id of folderSubtreeIds(item.id)) invalidIds.add(id);
+  }
+  const targetId = await pickMoveTarget({ currentLocations: [currentLocation], invalidIds });
+  if (targetId === undefined) return;
+  try {
+    if (kind === 'media') {
+      await api(`/api/media/${item.id}/move`, { method: 'POST', body: { folder_id: targetId } });
+    } else {
+      await api(`/api/folders/${item.id}/move`, { method: 'POST', body: { parent_id: targetId } });
+    }
+    toast(t('folders.moved'), 'success');
+    await refreshMediaArea();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
 }
 
 /* ============================================================
@@ -737,7 +1003,7 @@ function cardHtml(m) {
     ? `<img src="/api/media/${m.id}/stream/original" loading="lazy" alt="" draggable="false">`
     : '';
   const openLabel = kind === 'comic' ? t('media.action.read') : kind === 'file' ? t('media.action.info') : t('media.action.open');
-  return `<div class="card" data-id="${m.id}" data-media-id="${m.id}" data-kind="${kind}" data-folder-id="${m.folder_id ?? ''}" draggable="true">
+  return `<div class="card selectable" data-id="${m.id}" data-media-id="${m.id}" data-kind="${kind}" data-folder-id="${m.folder_id ?? ''}" data-select-key="media:${m.id}" draggable="true">
     <div class="thumb kind-${kind}">
       ${img}
       <span class="kind-ico">${kindIcon(kind)}</span>
@@ -773,6 +1039,8 @@ async function deleteMedia(id) {
   if (!confirm(t('media.deleteConfirm', { name }))) return;
   try {
     await api(`/api/media/${id}`, { method: 'DELETE' });
+    state.selection.delete(`media:${id}`);
+    updateSelectionUi();
     toast(t('media.deleted'), 'success');
     if (state.detail && state.detail.id === id) closeModal();
     refreshTags();
@@ -794,20 +1062,36 @@ function bindMediaGrid(grid) {
     const id = Number(card.dataset.id);
     const kind = card.dataset.kind;
     const actEl = e.target.closest('[data-act]');
-    const act = actEl ? actEl.dataset.act : 'open';
+    const act = actEl ? actEl.dataset.act : null;
     if (act === 'download') return; // 기본 링크 동작
-    e.preventDefault();
     if (act === 'menu') {
+      e.preventDefault();
       e.stopPropagation();
       const m = findMedia(id);
       if (m) {
+        if (!state.selection.has(`media:${id}`)) {
+          state.selection = new Set([`media:${id}`]);
+          state.selectionAnchor = { key: `media:${id}`, container: grid.id };
+          updateSelectionUi();
+        }
         const rect = actEl.getBoundingClientRect();
-        mediaContextMenu(m, rect.left, rect.bottom + 4);
+        if (state.selection.size > 1) selectionContextMenu(rect.left, rect.bottom + 4);
+        else mediaContextMenu(m, rect.left, rect.bottom + 4);
       }
       return;
     }
-    if (act === 'delete') { deleteMedia(id); return; }
-    openMediaItem(id, kind);
+    if (act === 'delete') { e.preventDefault(); deleteMedia(id); return; }
+    if (act === 'open') { e.preventDefault(); openMediaItem(id, kind); return; }
+    e.preventDefault();
+    handleSelectionClick('media', id, e, grid);
+  });
+
+  grid.addEventListener('dblclick', (e) => {
+    const card = e.target.closest('.card');
+    if (!card) return;
+    if (e.target.closest('[data-act]')) return;
+    e.preventDefault();
+    openMediaItem(Number(card.dataset.id), card.dataset.kind);
   });
 
   grid.addEventListener('contextmenu', (e) => {
@@ -815,18 +1099,25 @@ function bindMediaGrid(grid) {
     if (!card) return;
     e.preventDefault();
     e.stopPropagation();
-    const m = findMedia(Number(card.dataset.mediaId));
-    if (m) mediaContextMenu(m, e.clientX, e.clientY);
+    const id = Number(card.dataset.mediaId);
+    const key = `media:${id}`;
+    if (!state.selection.has(key)) {
+      state.selection = new Set([key]);
+      state.selectionAnchor = { key, container: grid.id };
+      updateSelectionUi();
+    }
+    if (state.selection.size > 1) {
+      selectionContextMenu(e.clientX, e.clientY);
+    } else {
+      const m = findMedia(id);
+      if (m) mediaContextMenu(m, e.clientX, e.clientY);
+    }
   });
 
   grid.addEventListener('dragstart', (e) => {
     const card = e.target.closest('.card[data-media-id]');
     if (!card) return;
-    state.dragPayload = { type: 'media', id: Number(card.dataset.mediaId) };
-    try {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', `media:${state.dragPayload.id}`);
-    } catch { /* ignore */ }
+    startSelectionDrag('media', Number(card.dataset.mediaId), e, grid.id);
     card.classList.add('dragging');
   });
   grid.addEventListener('dragend', (e) => {
@@ -886,11 +1177,13 @@ function renderMediaView() {
       empty.classList.add('hidden');
     }
     loadMore.classList.add('hidden');
+    updateSelectionUi();
     return;
   }
   empty.classList.add('hidden');
   grid.innerHTML = items.map(cardHtml).join('');
   loadMore.classList.toggle('hidden', items.length >= state.media.total);
+  updateSelectionUi();
 }
 
 async function loadComics(reset = true) {
@@ -918,11 +1211,13 @@ function renderComicsView() {
     grid.innerHTML = '';
     empty.classList.remove('hidden');
     loadMore.classList.add('hidden');
+    updateSelectionUi();
     return;
   }
   empty.classList.add('hidden');
   grid.innerHTML = items.map(cardHtml).join('');
   loadMore.classList.toggle('hidden', items.length >= state.comics.total);
+  updateSelectionUi();
 }
 
 /* ============================================================
@@ -1981,12 +2276,14 @@ function applyLanguage() {
     renderReader();
     showPage(index);
   }
+  updateSelectionUi();
 }
 
 function setView(view) {
   state.view = view;
   $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== `view-${view}`));
   $$('#nav button').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === view));
+  clearSelection();
   closeContextMenu();
   if (view !== 'media') $('#load-more').classList.add('hidden');
   if (view === 'media') {
@@ -2012,12 +2309,26 @@ function bindFolderArea() {
       e.stopPropagation();
       const f = folderById(id);
       if (f) {
+        if (!state.selection.has(`folder:${id}`)) {
+          state.selection = new Set([`folder:${id}`]);
+          state.selectionAnchor = { key: `folder:${id}`, container: grid.id };
+          updateSelectionUi();
+        }
         const rect = menuBtn.getBoundingClientRect();
-        folderContextMenu(f, rect.left, rect.bottom + 4);
+        if (state.selection.size > 1) selectionContextMenu(rect.left, rect.bottom + 4);
+        else folderContextMenu(f, rect.left, rect.bottom + 4);
       }
       return;
     }
-    setCurrentFolder(id);
+    handleSelectionClick('folder', id, e, grid);
+  });
+
+  grid.addEventListener('dblclick', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    if (e.target.closest('[data-folder-menu]')) return;
+    e.preventDefault();
+    setCurrentFolder(Number(card.dataset.folderId));
   });
 
   grid.addEventListener('contextmenu', (e) => {
@@ -2025,18 +2336,25 @@ function bindFolderArea() {
     if (!card) return;
     e.preventDefault();
     e.stopPropagation();
-    const f = folderById(Number(card.dataset.folderId));
-    if (f) folderContextMenu(f, e.clientX, e.clientY);
+    const id = Number(card.dataset.folderId);
+    const key = `folder:${id}`;
+    if (!state.selection.has(key)) {
+      state.selection = new Set([key]);
+      state.selectionAnchor = { key, container: grid.id };
+      updateSelectionUi();
+    }
+    if (state.selection.size > 1) {
+      selectionContextMenu(e.clientX, e.clientY);
+    } else {
+      const f = folderById(id);
+      if (f) folderContextMenu(f, e.clientX, e.clientY);
+    }
   });
 
   grid.addEventListener('dragstart', (e) => {
     const card = e.target.closest('.folder-card');
     if (!card) return;
-    state.dragPayload = { type: 'folder', id: Number(card.dataset.folderId) };
-    try {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', `folder:${state.dragPayload.id}`);
-    } catch { /* ignore */ }
+    startSelectionDrag('folder', Number(card.dataset.folderId), e, grid.id);
     card.classList.add('dragging');
   });
   grid.addEventListener('dragend', (e) => {
@@ -2135,6 +2453,7 @@ function bindGlobalEvents() {
     const btn = e.target.closest('.chip[data-kind]');
     if (!btn) return;
     state.kind = btn.dataset.kind;
+    clearSelection();
     renderKindFilters();
     loadMedia(true);
   });
@@ -2144,6 +2463,7 @@ function bindGlobalEvents() {
     const btn = e.target.closest('.chip[data-tag-id]');
     if (!btn) return;
     state.tagId = btn.dataset.tagId ? Number(btn.dataset.tagId) : null;
+    clearSelection();
     renderTagFilters();
     loadMedia(true);
   });
@@ -2152,6 +2472,7 @@ function bindGlobalEvents() {
   let searchTimer = null;
   $('#search').addEventListener('input', (e) => {
     state.q = e.target.value;
+    clearSelection();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       if (state.view === 'media') loadMedia(true);
@@ -2212,6 +2533,22 @@ function bindGlobalEvents() {
   bindMediaGrid($('#comics-grid'));
   bindFolderArea();
   $('#new-folder-btn').addEventListener('click', () => createFolder(state.currentFolderId));
+
+  // 다중 선택 도구 모음
+  $('#selection-move').addEventListener('click', () => openSelectionMovePicker());
+  $('#selection-delete').addEventListener('click', () => deleteSelection());
+  $('#selection-clear').addEventListener('click', () => clearSelection());
+
+  // 드래그 박스 선택 (빈 영역 드래그)
+  const startMarqueeFrom = (e) => {
+    if (!state.started) return;
+    const container = e.target.closest('#folder-grid, #media-grid, #comics-grid')
+      || e.target.closest('#view-media, #view-comics');
+    if (!container) return;
+    beginMarquee(e, container);
+  };
+  $('#view-media').addEventListener('mousedown', startMarqueeFrom);
+  $('#view-comics').addEventListener('mousedown', startMarqueeFrom);
 
   // 커스텀 우클릭 메뉴
   const contextMenu = $('#context-menu');

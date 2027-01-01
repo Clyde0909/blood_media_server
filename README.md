@@ -5,7 +5,8 @@ A self-hosted media server written in [Blood](https://github.com/anomalyco/blood
 - **Instant comic reader** — Reads ZIP/CBZ archives page by page without extracting them (natural sorting, keyboard/swipe navigation, width/screen fit, next-page preloading).
 - **Asynchronous encoding** — Background ffmpeg job queue with editable quality presets (resolution, CRF, audio bitrate). Configure auto-encoding on upload, the default preset, and the number of concurrent encodes.
 - **Folder and file management** — Create folders, nest them, rename/delete folders, move media between folders, and breadcrumb navigation. Deleting a folder recursively removes its contents.
-- **Custom right-click menu** — Right-click a media card, folder card, or empty library area for context actions (open, download, rename, move to folder, upload here, new folder, delete).
+- **Multi-selection** — Single-click selects, double-click opens. Use `Ctrl`/`Cmd`+click to toggle, `Shift`+click for a range, or drag a selection box on empty space. Selected media/folders can be moved or deleted together via the selection bar or right-click menu.
+- **Custom right-click menu** — Right-click a media card, folder card, or empty library area for context actions (open, download, rename, move to folder, upload here, new folder, delete). Right-clicking a multi-selection shows bulk move/delete actions.
 - **Drag and drop** — Drop files from the OS to upload into the current folder or directly onto a folder card/breadcrumb. Drag media cards or folders onto another folder (or breadcrumb) to move them.
 - **Tag management** — Attach/remove tags per file, filter by tag, and search by name.
 - **Web upload/download** — Drag and drop, progress/speed display, unlimited size, and an **Erase all finished** button in the upload panel. Files stream from the browser to the server and are written to disk in chunks instead of being buffered in memory.
@@ -88,7 +89,7 @@ server {
 ## Usage
 
 1. **Upload** — Click `+ Upload` or drag files into the browser window. Multiple files can be selected (up to two parallel uploads). Uploads go into the current folder; use `Erase all finished` to remove completed/failed/cancelled entries from the upload panel.
-2. **Folders** — Use `New folder` or right-click the empty media area to create folders. Open a folder by clicking it, navigate with the breadcrumb, right-click for folder actions, or drag folders/media onto a folder or breadcrumb to move them. Dropping OS files onto a folder card uploads into that folder.
+2. **Folders** — Use `New folder` or right-click the empty media area to create folders. Click a card to select it and double-click a folder to open it. Navigate with the breadcrumb, right-click for folder actions, or drag selected folders/media onto a folder or breadcrumb to move them. Dropping OS files onto a folder card uploads into that folder.
 3. **Video** — Uploading a video queues an encoding job with the default preset when auto-encoding is enabled. Click a card to play the original or an encoded variant, queue additional encodes, edit tags, download, or delete.
 4. **Comics** — Click `Read` on a `.zip`/`.cbz` card to open the reader. Use `←`/`→`, `PageUp`/`PageDown`, `Space`, or swipe on mobile to turn pages; `Esc` closes the reader.
 5. **Encoding jobs** — Check progress and cancel, retry, or delete results. Completed outputs can be played and downloaded from the detail view.
