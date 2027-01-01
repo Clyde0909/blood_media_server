@@ -13,31 +13,102 @@ const trPresetName = (name) => I18n.translatePresetName(name);
 const AUTH_HASH_KEY = 'media_server_access_hash';
 const AUTH_EXPIRES_KEY = 'media_server_access_expires';
 let deferredInstallPrompt = null;
+let pwaSwRegistered = false;
+let pwaSwActive = false;
+let pwaSwError = false;
+
+function isStandaloneApp() {
+  try {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+      || window.navigator.standalone === true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function pwaSwStatusText() {
+  if (!('serviceWorker' in navigator)) return t('pwa.swUnsupported');
+  if (pwaSwError) return t('pwa.swError');
+  if (pwaSwActive || (navigator.serviceWorker && navigator.serviceWorker.controller)) return t('pwa.swActive');
+  if (pwaSwRegistered) return t('pwa.swReady');
+  return t('pwa.swNone');
+}
+
+function openInstallHelp() {
+  const root = $('#picker-root');
+  if (!root) return;
+  const secure = !!window.isSecureContext;
+  let body = '';
+  if (isStandaloneApp()) {
+    body = `<p>${esc(t('pwa.alreadyInstalled'))}</p>`;
+  } else if (!secure) {
+    body = `<p>${esc(t('pwa.httpsRequired'))}</p><p class="muted small">${esc(window.location.origin)}</p>`;
+  } else {
+    body = `<p>${esc(t('pwa.browserMenuHint'))}</p><p class="muted small">${esc(t('pwa.iosHint'))}</p>`;
+  }
+  root.innerHTML = `<div class="picker-backdrop" id="install-backdrop">
+    <div class="picker-modal" role="dialog" aria-modal="true">
+      <div class="picker-head">
+        <strong>${esc(t('pwa.installTitle'))}</strong>
+        <button class="icon-btn" id="install-close" title="${esc(t('common.close'))}">✕</button>
+      </div>
+      <div class="install-help">
+        ${body}
+        <div class="info-note" style="margin-top:10px;">
+          ${esc(t('pwa.statusSecure'))}: ${secure ? '✅' : '❌'}<br>
+          ${esc(t('pwa.statusSw'))}: ${esc(pwaSwStatusText())}
+        </div>
+      </div>
+    </div>
+  </div>`;
+  $('#install-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'install-backdrop') closeMovePicker();
+  });
+  $('#install-close').addEventListener('click', () => closeMovePicker());
+}
 
 function bindPwa() {
-  const installBtn = $('#install-btn');
+  const installBtns = $$('#install-btn, #login-install-btn');
+  const syncVisibility = () => {
+    const hide = isStandaloneApp();
+    installBtns.forEach((btn) => btn.classList.toggle('hidden', hide));
+  };
+  syncVisibility();
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
-    if (installBtn) installBtn.classList.remove('hidden');
+    syncVisibility();
   });
   window.addEventListener('appinstalled', () => {
     deferredInstallPrompt = null;
-    if (installBtn) installBtn.classList.add('hidden');
+    installBtns.forEach((btn) => btn.classList.add('hidden'));
   });
-  if (installBtn) {
-    installBtn.addEventListener('click', async () => {
-      if (!deferredInstallPrompt) return;
-      deferredInstallPrompt.prompt();
-      try { await deferredInstallPrompt.userChoice; } catch (_) { /* ignore */ }
-      deferredInstallPrompt = null;
-      installBtn.classList.add('hidden');
+  installBtns.forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        try { await deferredInstallPrompt.userChoice; } catch (_) { /* ignore */ }
+        deferredInstallPrompt = null;
+        syncVisibility();
+        return;
+      }
+      openInstallHelp();
+    });
+  });
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').then((reg) => {
+      pwaSwRegistered = true;
+      if (reg.active) pwaSwActive = true;
+    }).catch(() => {
+      pwaSwError = true;
+    });
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      pwaSwActive = true;
     });
   }
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => { /* ignore */ });
-  }
 }
+
+bindPwa();
 
 function getStoredAuth() {
   try {
@@ -2975,7 +3046,6 @@ document.addEventListener('DOMContentLoaded', () => {
   loadSortPrefs();
   updateSortUi();
   populateLanguageSelects();
-  bindPwa();
   bindLogin();
   bindGlobalEvents();
   checkAuthAndStart();

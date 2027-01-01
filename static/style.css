@@ -930,3 +930,7 @@ main {
 .storage-row strong { font-weight: 600; }
 .storage-row.muted { color: var(--muted); gap: 12px; }
 .storage-progress { height: 6px; }
+
+.install-help { padding: 16px; font-size: 13px; line-height: 1.65; }
+.install-help p { margin: 0 0 9px; }
+.install-help p:last-child { margin-bottom: 0; }

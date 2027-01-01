@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-i18n="app.title">Media Server</title>
   <link rel="icon" href="/static/icon-192.png">
-  <link rel="manifest" href="/static/manifest.json">
+  <link rel="manifest" href="/static/manifest.webmanifest">
   <meta name="theme-color" content="#6366f1">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -21,6 +21,7 @@
       <input id="login-password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-placeholder="auth.passwordPlaceholder" required>
       <button type="submit" class="btn primary wide" data-i18n="auth.login">Log in</button>
       <div id="login-error" class="form-error hidden"></div>
+      <button type="button" id="login-install-btn" class="btn ghost wide" data-i18n="pwa.install">Install app</button>
       <select id="login-lang-select" class="lang-select" data-lang-select data-i18n-aria-label="settings.language" aria-label="Language"></select>
     </form>
   </div>
@@ -38,7 +39,7 @@
         <input id="search" class="search" type="search" placeholder="Search by name…" data-i18n-placeholder="nav.searchPlaceholder" autocomplete="off">
         <select id="lang-select" class="lang-select" data-lang-select data-i18n-aria-label="settings.language" aria-label="Language"></select>
         <button id="upload-btn" class="btn primary" data-i18n="nav.upload">+ Upload</button>
-        <button id="install-btn" class="btn ghost hidden" data-i18n="pwa.install">Install app</button>
+        <button id="install-btn" class="btn ghost" data-i18n="pwa.install">Install app</button>
         <button id="logout-btn" class="btn ghost hidden" data-i18n="auth.logout">Log out</button>
       </div>
     </header>

@@ -1374,7 +1374,8 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     }
     if req.path == "/sw.js" {
         if req.method == "GET" || req.method == "HEAD" {
-            return serve_static(req, "sw.js")?
+            let resp = serve_static(req, "sw.js")?
+            return with_header(move resp, "Service-Worker-Allowed", "/")
         }
         return error_response(405u16, "Method Not Allowed")
     }

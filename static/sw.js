@@ -1,12 +1,12 @@
 'use strict';
 
-const CACHE_NAME = 'media-server-static-v1';
+const CACHE_NAME = 'media-server-static-v2';
 const PRECACHE_URLS = [
   '/',
   '/static/style.css',
   '/static/i18n.js',
   '/static/app.js',
-  '/static/manifest.json',
+  '/static/manifest.webmanifest',
   '/static/icon-192.png',
   '/static/icon-512.png',
 ];

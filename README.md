@@ -210,7 +210,7 @@ curl -H "Range: bytes=0-1023" "http://localhost:8000/api/media/2/stream/original
 
 ## PWA installation
 
-The dashboard includes `static/manifest.json`, `static/sw.js`, and 192/512 PNG icons. `/sw.js` is served from the site root so its scope covers the whole app.
+The dashboard includes `static/manifest.webmanifest`, `static/sw.js`, and 192/512 PNG icons. `/sw.js` is served from the site root with `Service-Worker-Allowed: /` so its scope covers the whole app.
 
 - On Chrome/Edge/Android, use the **Install app** button in the top bar when it appears (or the browser's install menu).
 - On iOS Safari, use Share → Add to Home Screen.
