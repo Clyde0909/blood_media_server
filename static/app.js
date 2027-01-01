@@ -332,47 +332,191 @@ async function refreshMediaArea() {
   else if (state.view === 'comics') await loadComics(true);
 }
 
+
+function promptNameModal(opts) {
+  return new Promise((resolve) => {
+    const root = $('#name-modal-root');
+    if (!root) { resolve(null); return; }
+    const maxLength = opts.maxLength || 100;
+    const initial = opts.value ?? '';
+    const confirmLabel = opts.confirmLabel || t('common.save');
+    root.innerHTML = `<div class="name-modal-backdrop" id="name-modal-backdrop">
+      <form class="name-modal" id="name-modal-form" role="dialog" aria-modal="true">
+        <div class="name-modal-head">
+          <strong>${esc(opts.title || '')}</strong>
+          <button class="icon-btn" type="button" id="name-modal-close" title="${esc(t('common.close'))}">✕</button>
+        </div>
+        <div class="name-modal-body">
+          <label class="field">${esc(opts.label || t('folders.nameLabel'))}
+            <input id="name-modal-input" type="text" maxlength="${maxLength}" value="${esc(initial)}" placeholder="${esc(opts.placeholder || '')}" autocomplete="off" required>
+          </label>
+          <div id="name-modal-error" class="form-error hidden"></div>
+        </div>
+        <div class="name-modal-footer">
+          <button type="button" class="btn small" id="name-modal-cancel">${esc(t('common.cancel'))}</button>
+          <button type="submit" class="btn primary small" id="name-modal-submit">${esc(confirmLabel)}</button>
+        </div>
+      </form>
+    </div>`;
+
+    const input = $('#name-modal-input');
+    const errorEl = $('#name-modal-error');
+    const submitBtn = $('#name-modal-submit');
+    let settled = false;
+    let submitting = false;
+
+    function cleanup(result) {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      root.innerHTML = '';
+      resolve(result);
+    }
+
+    function showError(message) {
+      errorEl.textContent = message;
+      errorEl.classList.remove('hidden');
+      input.focus();
+      input.select();
+    }
+
+    async function submit() {
+      if (submitting) return;
+      const value = input.value.trim();
+      if (!value) {
+        showError(t(opts.requiredKey || 'error.folderNameRequired'));
+        return;
+      }
+      if (value.length > maxLength) {
+        showError(t(opts.tooLongKey || 'error.folderNameTooLong'));
+        return;
+      }
+      if (opts.onSubmit) {
+        submitting = true;
+        submitBtn.disabled = true;
+        let failure = null;
+        try {
+          failure = await opts.onSubmit(value);
+        } catch (e) {
+          failure = (e && e.message) ? e.message : String(e);
+        }
+        submitting = false;
+        submitBtn.disabled = false;
+        if (failure) {
+          showError(failure);
+          return;
+        }
+      }
+      cleanup(value);
+    }
+
+    function onKeyDown(e) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(null);
+      }
+    }
+
+    document.addEventListener('keydown', onKeyDown, true);
+    $('#name-modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'name-modal-backdrop') cleanup(null);
+    });
+    $('#name-modal-close').addEventListener('click', () => cleanup(null));
+    $('#name-modal-cancel').addEventListener('click', () => cleanup(null));
+    $('#name-modal-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      submit();
+    });
+    input.addEventListener('input', () => errorEl.classList.add('hidden'));
+    setTimeout(() => { input.focus(); input.select(); }, 20);
+  });
+}
+
 async function createFolder(parentId = state.currentFolderId) {
-  const name = prompt(t('folders.newPrompt'), '');
-  if (name === null) return;
-  const trimmed = name.trim();
-  if (!trimmed) return;
-  try {
-    await api('/api/folders', { method: 'POST', body: { name: trimmed, parent_id: parentId ?? null } });
-    toast(t('folders.created'), 'success');
-    await loadFolders();
-  } catch (e) {
-    if (!e.isAuth) toast(e.message);
-  }
+  let succeeded = false;
+  const value = await promptNameModal({
+    title: t('folders.new'),
+    label: t('folders.nameLabel'),
+    placeholder: t('folders.namePlaceholder'),
+    value: '',
+    maxLength: 100,
+    confirmLabel: t('folders.create'),
+    requiredKey: 'error.folderNameRequired',
+    tooLongKey: 'error.folderNameTooLong',
+    onSubmit: async (name) => {
+      try {
+        await api('/api/folders', { method: 'POST', body: { name, parent_id: parentId ?? null } });
+        succeeded = true;
+        return null;
+      } catch (e) {
+        if (e.isAuth) return null;
+        return e.message;
+      }
+    },
+  });
+  if (value === null || !succeeded) return;
+  toast(t('folders.created'), 'success');
+  await loadFolders();
 }
 
 async function renameFolderAction(folder) {
-  const next = prompt(t('folders.renamePrompt'), folder.name);
-  if (next === null) return;
-  const trimmed = next.trim();
-  if (!trimmed || trimmed === folder.name) return;
-  try {
-    await api(`/api/folders/${folder.id}`, { method: 'PATCH', body: { name: trimmed } });
-    toast(t('folders.renamed'), 'success');
-    await refreshMediaArea();
-  } catch (e) {
-    if (!e.isAuth) toast(e.message);
-  }
+  let changed = false;
+  const value = await promptNameModal({
+    title: t('folders.rename'),
+    label: t('folders.nameLabel'),
+    value: folder.name,
+    maxLength: 100,
+    confirmLabel: t('common.save'),
+    requiredKey: 'error.folderNameRequired',
+    tooLongKey: 'error.folderNameTooLong',
+    onSubmit: async (name) => {
+      if (name === folder.name) return null;
+      try {
+        await api(`/api/folders/${folder.id}`, { method: 'PATCH', body: { name } });
+        changed = true;
+        return null;
+      } catch (e) {
+        if (e.isAuth) return null;
+        return e.message;
+      }
+    },
+  });
+  if (value === null || !changed) return;
+  toast(t('folders.renamed'), 'success');
+  await refreshMediaArea();
 }
 
 async function renameMediaAction(m) {
-  const next = prompt(t('detail.renamePrompt'), m.name);
-  if (next === null) return;
-  const trimmed = next.trim();
-  if (!trimmed || trimmed === m.name) return;
-  try {
-    const updated = await api(`/api/media/${m.id}`, { method: 'PATCH', body: { name: trimmed } });
-    if (state.detail && state.detail.id === m.id) state.detail = updated;
-    toast(t('detail.renamed'), 'success');
-    await refreshMediaArea();
-  } catch (e) {
-    if (!e.isAuth) toast(e.message);
-  }
+  let changed = false;
+  const value = await promptNameModal({
+    title: t('detail.rename'),
+    label: t('settings.name'),
+    value: m.name,
+    maxLength: 200,
+    confirmLabel: t('common.save'),
+    requiredKey: 'error.nameRequired',
+    tooLongKey: 'error.nameTooLong',
+    onSubmit: async (name) => {
+      if (name === m.name) return null;
+      try {
+        const updated = await api(`/api/media/${m.id}`, { method: 'PATCH', body: { name } });
+        changed = true;
+        if (state.detail && state.detail.id === m.id) {
+          state.detail = updated;
+          const title = $('#modal-title');
+          if (title) title.textContent = updated.name;
+        }
+        return null;
+      } catch (e) {
+        if (e.isAuth) return null;
+        return e.message;
+      }
+    },
+  });
+  if (value === null || !changed) return;
+  toast(t('detail.renamed'), 'success');
+  await refreshCurrentList();
 }
 
 async function deleteFolderAction(folder) {
@@ -1092,19 +1236,8 @@ function renderModal() {
   });
   $('#modal-close').addEventListener('click', closeModal);
   $('#modal-delete').addEventListener('click', () => deleteMedia(d.id));
-  $('#modal-rename').addEventListener('click', async () => {
-    const next = prompt(t('detail.renamePrompt'), state.detail.name);
-    if (!next || !next.trim() || next.trim() === state.detail.name) return;
-    try {
-      const updated = await api(`/api/media/${state.detail.id}`, {
-        method: 'PATCH', body: { name: next.trim() },
-      });
-      state.detail = updated;
-      const title = $('#modal-title');
-      if (title) title.textContent = updated.name;
-      toast(t('detail.renamed'), 'success');
-      refreshCurrentList();
-    } catch (e) { if (!e.isAuth) toast(e.message); }
+  $('#modal-rename').addEventListener('click', () => {
+    if (state.detail) renameMediaAction(state.detail);
   });
 
   bindModalTags();
