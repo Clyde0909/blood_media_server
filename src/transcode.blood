@@ -1,0 +1,297 @@
+/// ffmpeg probing, async transcode dispatcher, and per-job worker threads.
+namespace media_server
+
+pub struct ProbeInfo {
+    pub duration: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+pub struct TranscodeJobArg {
+    pub job: TranscodeJoinedRow,
+    pub data_dir: str,
+    pub db_path: str,
+}
+
+fn ffprobe_output(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    match out.status {
+        .Code { code: code } => if code == 0u8 { .Some(out.stdout.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn probe_media(path: str) -> ProbeInfo needs { std.sys.Process } {
+    let dur_args: Vec<str> = []
+    dur_args.push("-v"); dur_args.push("error")
+    dur_args.push("-show_entries"); dur_args.push("format=duration")
+    dur_args.push("-of"); dur_args.push("default=nw=1:nk=1")
+    dur_args.push(path.clone())
+    let duration: Option<f64> = match ffprobe_output(dur_args) {
+        .Some(text) => try { .Some(std.num.parse_f64(text.trim())?) } catch { _ => .None },
+        .None => .None,
+    }
+    let dim_args: Vec<str> = []
+    dim_args.push("-v"); dim_args.push("error")
+    dim_args.push("-select_streams"); dim_args.push("v:0")
+    dim_args.push("-show_entries"); dim_args.push("stream=width,height")
+    dim_args.push("-of"); dim_args.push("csv=p=0")
+    dim_args.push(path.clone())
+    let mut_width: Option<i64> = .None
+    let mut_height: Option<i64> = .None
+    if ffprobe_output(dim_args) is .Some(text) {
+        let line = text.lines()
+        let first = if line.len() > 0u64 { line[0].trim().clone() } else { "" }
+        let cols = first.split(",")
+        if cols.len() >= 2u64 {
+            mut_width = parse_i64_opt(cols[0])
+            mut_height = parse_i64_opt(cols[1])
+        }
+    }
+    ProbeInfo { duration, width: mut_width, height: mut_height }
+}
+
+fn summarize_log(text: str) -> str {
+    let lines = text.split("\n")
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.len() > 0u64 {
+            kept.push(line)
+            if kept.len() > 6u64 {
+                let _ = kept.try_remove(0u64)
+            }
+        }
+    }
+    let out = ""
+    for i in 0..kept.len() {
+        if i > 0u64 { out.push(" | ") }
+        out.push(kept[i])
+    }
+    if out.len() > 900u64 {
+        let cut = out.floor_char_boundary(900u64)
+        return out[0..cut].clone()
+    }
+    if out.len() == 0u64 { "ffmpeg가 비정상 종료되었습니다" } else { out }
+}
+
+fn read_progress_us(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let needle = "out_time_us="
+    let idx = try { std.text.rfind(text, needle)? } catch { std.NotFound { .. } => return .None }
+    let start = idx + needle.len()
+    if start >= text.len() { return .None }
+    let rest = text[start..text.len()].clone()
+    let line = try { std.text.split_once(rest, "\n")?.before.clone() } catch { std.NotFound { .. } => rest.clone() }
+    parse_u64_opt(line.trim())
+}
+
+enum FfmpegOutcome {
+    Done,
+    Cancelled,
+    Failed(str),
+    SpawnFailed,
+}
+
+fn build_ffmpeg_cmd(job: TranscodeJoinedRow, src_path: str, tmp_path: str, prog_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = []
+    args.push("-hide_banner")
+    args.push("-loglevel"); args.push("error")
+    args.push("-y")
+    args.push("-i"); args.push(src_path.clone())
+    args.push("-map"); args.push("0:v:0")
+    args.push("-map"); args.push("0:a:0?")
+    let vf: str = if job.target_height > 0i64 {
+        "scale=-2:min(ih\\,${job.target_height})"
+    } else {
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    }
+    args.push("-vf"); args.push(vf)
+    args.push("-c:v"); args.push("libx264")
+    args.push("-preset"); args.push("veryfast")
+    args.push("-crf"); args.push("${job.crf}")
+    args.push("-pix_fmt"); args.push("yuv420p")
+    args.push("-c:a"); args.push("aac")
+    args.push("-b:a"); args.push("${job.audio_bitrate}k")
+    args.push("-ac"); args.push("2")
+    args.push("-movflags"); args.push("+faststart")
+    args.push("-progress"); args.push(prog_path.clone())
+    args.push("-nostats")
+    args.push(tmp_path.clone())
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    cmd
+}
+
+fn is_cancelled(tid: i64) -> bool needs { sql.Db } {
+    let row = try { get_transcode_row(tid)? } catch { _ => return false }
+    match row {
+        .Some(r) => r.status != "processing",
+        .None => true,
+    }
+}
+
+fn drive_ffmpeg(job: TranscodeJoinedRow, src_path: str, tmp_path: str, log_path: str, prog_path: str)
+    -> FfmpegOutcome needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    let cmd = build_ffmpeg_cmd(job, src_path, tmp_path, prog_path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .File { path: log_path.clone(), append: false },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return FfmpegOutcome.SpawnFailed }
+    let pid = child.pid()
+    let _ = try { update_transcode_pid(job.id, pid.to_i64())? } catch { _ => () }
+    let duration: f64 = job.media_duration ?? 0.0
+    let last_prog_ns: u64 = 0u64
+    loop {
+        if is_cancelled(job.id) {
+            std.sys.IoChild.abort(move child)
+            return FfmpegOutcome.Cancelled
+        }
+        let now = std.sys.Clock.now()
+        if now >= last_prog_ns + 900_000_000u64 {
+            last_prog_ns = now
+            if duration > 0.0 {
+                if read_progress_us(prog_path) is .Some(us) {
+                    let progress = us.to_f64() / 1_000_000.0 / duration
+                    let _ = try { update_transcode_progress(job.id, progress)? } catch { _ => () }
+                }
+            }
+        }
+        let waited = try { std.sys.IoChild.wait_within(mut child, 300_000_000u64)? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        if waited is .Some(_) {
+            let final_exit = try { std.sys.IoChild.wait(move child)? } catch { _ => std.sys.Exit.Unknown }
+            if is_cancelled(job.id) {
+                return FfmpegOutcome.Cancelled
+            }
+            let ok_code: bool = match final_exit {
+                .Code { code: code } => code == 0u8,
+                _ => false,
+            }
+            if ok_code {
+                return FfmpegOutcome.Done
+            }
+            let log_text = try { std.sys.Fs.read_text(log_path)? } catch { _ => "" }
+            return FfmpegOutcome.Failed(summarize_log(log_text))
+        }
+    }
+}
+
+pub fn run_transcode_job(move job: TranscodeJoinedRow, data_dir: str)
+    -> () needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError }
+{
+    let media_dir = path_join(data_dir, "transcodes/${job.media_id}")
+    std.sys.Fs.make_dir_all(media_dir)?
+    let out_rel = "transcodes/${job.media_id}/${job.id}.mp4"
+    let out_path = path_join(data_dir, out_rel.clone())
+    let tmp_path = path_join(media_dir, "${job.id}.tmp.mp4")
+    let log_path = path_join(media_dir, "${job.id}.log")
+    let prog_path = path_join(media_dir, "${job.id}.progress")
+    let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove(prog_path.clone())? } catch { _ => () }
+    let src_path = path_join(data_dir, job.media_rel_path)
+    let src_exists = try { std.sys.Fs.exists(src_path.clone())? } catch { _ => false }
+    if !src_exists {
+        mark_transcode_failed(job.id, "원본 파일을 찾을 수 없습니다")?
+        return
+    }
+    let outcome = drive_ffmpeg(job, src_path, tmp_path.clone(), log_path.clone(), prog_path.clone())
+    match outcome {
+        FfmpegOutcome.Done => {
+            let _ = try { std.sys.Fs.rename(tmp_path, out_path.clone())? } catch { _ => () }
+            let size: i64 = try {
+                let st = std.sys.Fs.stat(out_path.clone())?
+                st.len.to_i64()
+            } catch { _ => 0i64 }
+            let info = probe_media(out_path)
+            mark_transcode_done(job.id, out_rel, size, info.width, info.height)?
+        },
+        FfmpegOutcome.Cancelled => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        },
+        FfmpegOutcome.Failed(msg) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            mark_transcode_failed(job.id, msg)?
+        },
+        FfmpegOutcome.SpawnFailed => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            mark_transcode_failed(job.id, "ffmpeg 실행에 실패했습니다")?
+        },
+    }
+    let _ = try { std.sys.Fs.remove(prog_path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove(log_path)? } catch { _ => () }
+}
+
+fn transcode_job_entry(move arg: TranscodeJobArg) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let TranscodeJobArg { job, data_dir, db_path } = move arg
+    let tid = job.id
+    let _ = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            let fail_msg: Option<str> = try {
+                run_transcode_job(move job, data_dir)?
+                .None
+            } catch {
+                _ => .Some("인코딩 중 내부 오류가 발생했습니다"),
+            }
+            if fail_msg is .Some(msg) {
+                let _ = try { mark_transcode_failed(tid, msg)? } catch { _ => () }
+            }
+        }
+    } catch { _ => () }
+}
+
+fn sweep_jobs(mut jobs: Vec<std.sys.Thread<()>>) {
+    let i: u64 = 0u64
+    while i < jobs.len_linear() {
+        let finished = std.sys.Thread.is_finished(jobs.view_linear()[i])
+        if finished {
+            match jobs.try_remove(i) {
+                .Some(handle) => std.sys.Thread.join(move handle),
+                .None => break,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Called from the main event loop: joins finished workers and starts pending jobs.
+pub fn dispatch_pending_jobs(mut jobs: Vec<std.sys.Thread<()>>, data_dir: str)
+    -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Stdio, sql.Db }
+       fails { sql.Error }
+{
+    sweep_jobs(mut jobs)
+    let settings = get_settings()?
+    let conc = settings.transcode_concurrency
+    loop {
+        let active = count_transcodes_by_status("processing")?
+        if active >= conc { break }
+        let claimed = claim_next_pending()?
+        let job = match claimed {
+            .Some(j) => j,
+            .None => break,
+        }
+        let arg = TranscodeJobArg { job, data_dir: data_dir.clone(), db_path: path_join(data_dir, "media.db") }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("transcode-job") }, transcode_job_entry) {
+            .Ok(handle) => jobs.push_linear(move handle),
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move err
+                let TranscodeJobArg { job, .. } = move arg
+                let _ = try { mark_transcode_failed(job.id, "작업 스레드를 시작하지 못했습니다")? } catch { _ => () }
+            },
+        }
+    }
+}

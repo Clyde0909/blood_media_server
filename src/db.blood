@@ -1,0 +1,590 @@
+/// SQLite persistence layer (media, tags, presets, transcode jobs, settings, sessions).
+namespace media_server
+
+@derive(sql.Row)
+pub struct IdRow {
+    pub id: i64,
+}
+
+@derive(sql.Row, std.Eq, std.Show)
+pub struct MediaRow {
+    pub id: i64,
+    pub name: str,
+    pub original_name: str,
+    pub kind: str,
+    pub ext: str,
+    pub mime: str,
+    pub size: i64,
+    pub rel_path: str,
+    pub duration: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+pub struct TagBrief {
+    pub id: i64,
+    pub name: str,
+}
+
+@derive(sql.Row)
+pub struct TagRow {
+    pub id: i64,
+    pub name: str,
+    pub count: i64,
+}
+
+@derive(sql.Row)
+pub struct PresetRow {
+    pub id: i64,
+    pub name: str,
+    pub height: i64,
+    pub crf: i64,
+    pub audio_bitrate: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+pub struct TranscodeJoinedRow {
+    pub id: i64,
+    pub media_id: i64,
+    pub preset_id: Option<i64>,
+    pub preset_name: str,
+    pub target_height: i64,
+    pub crf: i64,
+    pub audio_bitrate: i64,
+    pub rel_path: Option<str>,
+    pub status: str,
+    pub progress: f64,
+    pub error: Option<str>,
+    pub size: Option<i64>,
+    pub out_width: Option<i64>,
+    pub out_height: Option<i64>,
+    pub created_at: str,
+    pub started_at: Option<str>,
+    pub finished_at: Option<str>,
+    pub pid: Option<i64>,
+    pub media_name: str,
+    pub media_kind: str,
+    pub media_duration: Option<f64>,
+    pub media_rel_path: str,
+}
+
+pub struct SettingsData {
+    pub auto_transcode: bool,
+    pub default_preset_id: Option<i64>,
+    pub transcode_concurrency: i64,
+}
+
+pub struct MediaQuery {
+    pub kind: Option<str>,
+    pub tag_id: Option<i64>,
+    pub q: Option<str>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub struct MediaPage {
+    pub items: Vec<MediaRow>,
+    pub total: i64,
+}
+
+pub const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS media (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    rel_path TEXT NOT NULL DEFAULT '',
+    duration REAL,
+    width INTEGER,
+    height INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_tags (
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (media_id, tag_id)
+);
+CREATE TABLE IF NOT EXISTS presets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    height INTEGER NOT NULL DEFAULT 720,
+    crf INTEGER NOT NULL DEFAULT 23,
+    audio_bitrate INTEGER NOT NULL DEFAULT 128,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transcodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    preset_id INTEGER,
+    preset_name TEXT NOT NULL,
+    target_height INTEGER NOT NULL DEFAULT 0,
+    crf INTEGER NOT NULL DEFAULT 23,
+    audio_bitrate INTEGER NOT NULL DEFAULT 128,
+    rel_path TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    progress REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    size INTEGER,
+    out_width INTEGER,
+    out_height INTEGER,
+    pid INTEGER,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
+CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at);
+CREATE INDEX IF NOT EXISTS idx_media_tags_tag ON media_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_transcodes_status ON transcodes(status);
+CREATE INDEX IF NOT EXISTS idx_transcodes_media ON transcodes(media_id);
+"""
+
+pub fn init_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    let now = now_iso()
+    let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM presets", [])?
+    if count == 0 {
+        let _ = sql.exec(
+            "INSERT INTO presets(name, height, crf, audio_bitrate, created_at) VALUES (?,?,?,?,?)",
+            [sql.text("고화질 1080p"), sql.int(1080), sql.int(20), sql.int(192), sql.text(now.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO presets(name, height, crf, audio_bitrate, created_at) VALUES (?,?,?,?,?)",
+            [sql.text("표준 720p"), sql.int(720), sql.int(23), sql.int(128), sql.text(now.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO presets(name, height, crf, audio_bitrate, created_at) VALUES (?,?,?,?,?)",
+            [sql.text("저용량 480p"), sql.int(480), sql.int(28), sql.int(96), sql.text(now)],
+        )?
+    }
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES ('auto_transcode', '1')", [],
+    )?
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES ('transcode_concurrency', '1')", [],
+    )?
+    let has_default = sql.scalar_opt<str>(
+        "SELECT value FROM settings WHERE key = 'default_preset_id'", [],
+    )?
+    if has_default is .None {
+        let primary = sql.query_opt<PresetRow>(
+            "SELECT * FROM presets WHERE name = '표준 720p'", [],
+        )?
+        let row: Option<PresetRow> = match primary {
+            .Some(p) => .Some(p),
+            .None => sql.query_opt<PresetRow>("SELECT * FROM presets ORDER BY id LIMIT 1", [])?,
+        }
+        if row is .Some(p) {
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('default_preset_id', ?)",
+                [sql.text("${p.id}")],
+            )?
+        }
+    }
+    // stale processing jobs from a previous run go back to the queue
+    let _ = sql.exec(
+        "UPDATE transcodes SET status='pending', progress=0, pid=NULL, started_at=NULL, finished_at=NULL WHERE status='processing'",
+        [],
+    )?
+}
+
+// ---------------------------------------------------------------- settings
+
+pub fn get_setting(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM settings WHERE key = ?", [sql.text(key)])?
+}
+
+pub fn set_setting(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [sql.text(key), sql.text(value)],
+    )?
+}
+
+pub fn get_settings() -> SettingsData needs { sql.Db } fails { sql.Error } {
+    let auto = (get_setting("auto_transcode")?) ?? "1"
+    let raw_default = get_setting("default_preset_id")? ?? ""
+    let default_id: Option<i64> = parse_i64_opt(raw_default)
+    let raw_conc = get_setting("transcode_concurrency")? ?? "1"
+    let mut_conc = parse_i64_or(raw_conc, 1i64)
+    let conc = std.num.clamp(mut_conc, 1i64, 8i64)
+    SettingsData {
+        auto_transcode: auto == "1",
+        default_preset_id: default_id,
+        transcode_concurrency: conc,
+    }
+}
+
+// ---------------------------------------------------------------- presets
+
+pub fn list_presets() -> Vec<PresetRow>  needs {  sql.Db  } fails {  sql.Error  }{
+    sql.query_as<PresetRow>("SELECT * FROM presets ORDER BY height DESC, id ASC", [])?
+}
+
+pub fn get_preset(id: i64) -> Option<PresetRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<PresetRow>("SELECT * FROM presets WHERE id = ?", [sql.int(id)])?
+}
+
+pub fn create_preset(name: str, height: i64, crf: i64, audio: i64) -> PresetRow  needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }{
+    let row = sql.returning_one<PresetRow>(
+        "INSERT INTO presets(name, height, crf, audio_bitrate, created_at) VALUES (?,?,?,?,?) RETURNING *",
+        [sql.text(name), sql.int(height), sql.int(crf), sql.int(audio), sql.text(now_iso())],
+    )?
+    row
+}
+
+pub fn update_preset(id: i64, name: str, height: i64, crf: i64, audio: i64) -> Option<PresetRow>  needs {  sql.Db  } fails {  sql.Error  }{
+    sql.query_opt<PresetRow>(
+        "UPDATE presets SET name=?, height=?, crf=?, audio_bitrate=? WHERE id=? RETURNING *",
+        [sql.text(name), sql.int(height), sql.int(crf), sql.int(audio), sql.int(id)],
+    )?
+}
+
+pub fn delete_preset(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM presets WHERE id = ?", [sql.int(id)])?
+    let current = get_setting("default_preset_id")? ?? ""
+    if current == "${id}" {
+        let nxt = sql.query_opt<IdRow>("SELECT id FROM presets ORDER BY id LIMIT 1", [])?
+        let value = match nxt {
+            .Some(r) => "${r.id}",
+            .None => "",
+        }
+        set_setting("default_preset_id", value)?
+    }
+}
+
+// ---------------------------------------------------------------- media
+
+pub fn create_media(name: str, original_name: str, kind: str, ext: str, mime: str)
+    -> i64 needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }
+{
+    let now = now_iso()
+    let row = sql.returning_one<IdRow>(
+        """
+           INSERT INTO media(name, original_name, kind, ext, mime, size, rel_path, created_at, updated_at)
+           VALUES (?,?,?,?,?,0,'',?,?) RETURNING id
+        """,
+        [sql.text(name), sql.text(original_name), sql.text(kind), sql.text(ext), sql.text(mime), sql.text(now.clone()), sql.text(now)],
+    )?
+    row.id
+}
+
+pub fn update_media_file(id: i64, rel_path: str, size: i64, kind: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE media SET rel_path=?, size=?, kind=?, updated_at=? WHERE id=?",
+        [sql.text(rel_path), sql.int(size), sql.text(kind), sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn update_media_probe(id: i64, duration: Option<f64>, width: Option<i64>, height: Option<i64>)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let dur_val = match duration { .Some(v) => sql.Val.Real(v), .None => sql.null() }
+    let w_val = match width { .Some(v) => sql.int(v), .None => sql.null() }
+    let h_val = match height { .Some(v) => sql.int(v), .None => sql.null() }
+    let _ = sql.exec(
+        "UPDATE media SET duration=?, width=?, height=?, updated_at=? WHERE id=?",
+        [dur_val, w_val, h_val, sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn rename_media(id: i64, name: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE media SET name=?, updated_at=? WHERE id=?",
+        [sql.text(name), sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn get_media_row(id: i64) -> Option<MediaRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<MediaRow>(
+        "SELECT id, name, original_name, kind, ext, mime, size, rel_path, duration, width, height, created_at, updated_at FROM media WHERE id=?",
+        [sql.int(id)],
+    )?
+}
+
+pub fn delete_media_row(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM media WHERE id=?", [sql.int(id)])?
+}
+
+fn escape_like(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\\' || b == '%' || b == '_' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+pub fn list_media(q: MediaQuery) -> MediaPage  needs {  sql.Db  } fails {  sql.Error  }{
+    let limit = std.num.clamp(q.limit, 1i64, 200i64)
+    let offset = std.num.max(q.offset, 0i64)
+    let where_text = ""
+    let params: Vec<sql.Val> = []
+    if q.kind is .Some(k) {
+        if k != "all" && k.len() > 0 {
+            where_text.push(" AND m.kind = ?")
+            params.push(sql.text(k))
+        }
+    }
+    if q.tag_id is .Some(tid) {
+        where_text.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id = ?)")
+        params.push(sql.int(tid))
+    }
+    if q.q is .Some(text) {
+        if text.trim().len() > 0 {
+            let pattern = "%${escape_like(text.trim())}%"
+            where_text.push(" AND (m.name LIKE ? ESCAPE '\\' OR m.original_name LIKE ? ESCAPE '\\')")
+            params.push(sql.text(pattern.clone()))
+            params.push(sql.text(pattern))
+        }
+    }
+    let total: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM media m WHERE 1=1$where_text", params)?
+    params.push(sql.int(limit))
+    params.push(sql.int(offset))
+    let items = sql.query_as<MediaRow>(
+        "SELECT m.id, m.name, m.original_name, m.kind, m.ext, m.mime, m.size, m.rel_path, m.duration, m.width, m.height, m.created_at, m.updated_at FROM media m WHERE 1=1$where_text ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?",
+        params,
+    )?
+    MediaPage { items, total }
+}
+
+// ---------------------------------------------------------------- tags
+
+pub fn list_tags() -> Vec<TagRow>  needs {  sql.Db  } fails {  sql.Error  }{
+    sql.query_as<TagRow>(
+        "SELECT t.id, t.name, COUNT(mt.media_id) AS count FROM tags t LEFT JOIN media_tags mt ON mt.tag_id = t.id GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
+        [],
+    )?
+}
+
+pub fn get_tag(id: i64) -> Option<TagBrief> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TagBrief>("SELECT id, name FROM tags WHERE id=?", [sql.int(id)])?
+}
+
+pub fn find_tag_by_name(name: str) -> Option<TagBrief> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TagBrief>("SELECT id, name FROM tags WHERE name = ? COLLATE NOCASE", [sql.text(name)])?
+}
+
+pub fn create_tag(name: str) -> TagBrief  needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }{
+    sql.returning_one<TagBrief>(
+        "INSERT INTO tags(name, created_at) VALUES (?, ?) RETURNING id, name",
+        [sql.text(name), sql.text(now_iso())],
+    )?
+}
+
+pub fn delete_tag(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM tags WHERE id=?", [sql.int(id)])?
+}
+
+pub fn get_media_tags(media_id: i64) -> Vec<TagBrief>  needs {  sql.Db  } fails {  sql.Error  }{
+    sql.query_as<TagBrief>(
+        "SELECT t.id, t.name FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.media_id = ? ORDER BY t.name COLLATE NOCASE",
+        [sql.int(media_id)],
+    )?
+}
+
+pub fn set_media_tags(media_id: i64, tag_ids: [i64]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM media_tags WHERE media_id=?", [sql.int(media_id)])?
+    for i in 0..tag_ids.len() {
+        let _ = sql.exec(
+            "INSERT OR IGNORE INTO media_tags(media_id, tag_id) VALUES (?, ?)",
+            [sql.int(media_id), sql.int(tag_ids[i])],
+        )?
+    }
+}
+
+// ---------------------------------------------------------------- transcodes
+
+const TRANSCODE_SELECT: str = """
+SELECT t.id, t.media_id, t.preset_id, t.preset_name, t.target_height, t.crf, t.audio_bitrate,
+       t.rel_path, t.status, t.progress, t.error, t.size, t.out_width, t.out_height,
+       t.created_at, t.started_at, t.finished_at, t.pid,
+       m.name AS media_name, m.kind AS media_kind, m.duration AS media_duration, m.rel_path AS media_rel_path
+FROM transcodes t JOIN media m ON m.id = t.media_id
+"""
+
+pub fn create_transcode(media_id: i64, preset: PresetRow) -> TranscodeJoinedRow  needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }{
+    let row = sql.returning_one<IdRow>(
+        """
+           INSERT INTO transcodes(media_id, preset_id, preset_name, target_height, crf, audio_bitrate, status, progress, created_at)
+           VALUES (?,?,?,?,?,?,'pending',0,?) RETURNING id
+        """,
+        [
+            sql.int(media_id), sql.int(preset.id), sql.text(preset.name),
+            sql.int(preset.height), sql.int(preset.crf), sql.int(preset.audio_bitrate),
+            sql.text(now_iso()),
+        ],
+    )?
+    get_transcode_row(row.id)? ?? TranscodeJoinedRow {
+        id: row.id, media_id, preset_id: .Some(preset.id), preset_name: preset.name.clone(),
+        target_height: preset.height, crf: preset.crf, audio_bitrate: preset.audio_bitrate,
+        rel_path: .None, status: "pending", progress: 0.0, error: .None, size: .None,
+        out_width: .None, out_height: .None, created_at: "", started_at: .None,
+        finished_at: .None, pid: .None, media_name: "", media_kind: "video",
+        media_duration: .None, media_rel_path: "",
+    }
+}
+
+pub fn get_transcode_row(id: i64) -> Option<TranscodeJoinedRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TranscodeJoinedRow>("$TRANSCODE_SELECT WHERE t.id = ?", [sql.int(id)])?
+}
+
+pub fn list_transcodes(status: Option<str>, media_id: Option<i64>) -> Vec<TranscodeJoinedRow>  needs {  sql.Db  } fails {  sql.Error  }{
+    let where_text = ""
+    let params: Vec<sql.Val> = []
+    if status is .Some(s) {
+        if s.len() > 0 {
+            where_text.push(" AND t.status = ?")
+            params.push(sql.text(s))
+        }
+    }
+    if media_id is .Some(mid) {
+        where_text.push(" AND t.media_id = ?")
+        params.push(sql.int(mid))
+    }
+    sql.query_as<TranscodeJoinedRow>(
+        "$TRANSCODE_SELECT WHERE 1=1$where_text ORDER BY t.id DESC LIMIT 500",
+        params,
+    )?
+}
+
+pub fn claim_next_pending() -> Option<TranscodeJoinedRow>  needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }{
+    let pending = sql.query_opt<IdRow>(
+        "SELECT id FROM transcodes WHERE status='pending' ORDER BY id LIMIT 1", [],
+    )?
+    let pid_row = match pending {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let claimed = sql.query_opt<IdRow>(
+        "UPDATE transcodes SET status='processing', progress=0, error=NULL, pid=NULL, started_at=?, finished_at=NULL WHERE id=? AND status='pending' RETURNING id",
+        [sql.text(now_iso()), sql.int(pid_row.id)],
+    )?
+    match claimed {
+        .Some(r) => get_transcode_row(r.id)?,
+        .None => .None,
+    }
+}
+
+pub fn update_transcode_progress(id: i64, progress: f64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE transcodes SET progress=? WHERE id=? AND status='processing'",
+        [sql.Val.Real(std.num.clamp(progress, 0.0, 1.0)), sql.int(id)],
+    )?
+}
+
+pub fn update_transcode_pid(id: i64, pid: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE transcodes SET pid=? WHERE id=?", [sql.int(pid), sql.int(id)])?
+}
+
+pub fn mark_transcode_done(id: i64, rel_path: str, size: i64, width: Option<i64>, height: Option<i64>)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let w_val = match width { .Some(v) => sql.int(v), .None => sql.null() }
+    let h_val = match height { .Some(v) => sql.int(v), .None => sql.null() }
+    let _ = sql.exec(
+        "UPDATE transcodes SET status='done', progress=1, rel_path=?, size=?, out_width=?, out_height=?, error=NULL, pid=NULL, finished_at=? WHERE id=?",
+        [sql.text(rel_path), sql.int(size), w_val, h_val, sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn mark_transcode_failed(id: i64, message: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE transcodes SET status='failed', error=?, pid=NULL, finished_at=? WHERE id=? AND status <> 'cancelled'",
+        [sql.text(message), sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn mark_transcode_cancelled(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE transcodes SET status='cancelled', pid=NULL, finished_at=? WHERE id=? AND status IN ('pending','processing')",
+        [sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn retry_transcode(id: i64) -> bool  needs {  sql.Db  } fails {  sql.Error  }{
+    let row = sql.query_opt<IdRow>(
+        "UPDATE transcodes SET status='pending', progress=0, error=NULL, rel_path=NULL, size=NULL, out_width=NULL, out_height=NULL, pid=NULL, started_at=NULL, finished_at=NULL WHERE id=? AND status IN ('failed','cancelled') RETURNING id",
+        [sql.int(id)],
+    )?
+    row is .Some(_)
+}
+
+pub fn delete_transcode_row(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM transcodes WHERE id=?", [sql.int(id)])?
+}
+
+// helper because IdRow list needs extraction
+pub fn processing_pid_list() -> Vec<i64>  needs {  sql.Db  } fails {  sql.Error  }{
+    let rows = sql.query_as<IdRow>(
+        "SELECT pid AS id FROM transcodes WHERE status='processing' AND pid IS NOT NULL", [],
+    )?
+    let out: Vec<i64> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+pub fn reset_processing_to_pending() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE transcodes SET status='pending', progress=0, pid=NULL, started_at=NULL, finished_at=NULL WHERE status='processing'",
+        [],
+    )?
+}
+
+// ---------------------------------------------------------------- sessions
+
+pub fn create_session(token: str, expires_at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO sessions(token, expires_at) VALUES (?, ?)",
+        [sql.text(token), sql.int(expires_at)],
+    )?
+}
+
+pub fn valid_session(token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = sql.query_opt<IdRow>(
+        "SELECT rowid AS id FROM sessions WHERE token = ? AND expires_at > ?",
+        [sql.text(token), sql.int(now_epoch())],
+    )?
+    found is .Some(_)
+}
+
+pub fn delete_session(token: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM sessions WHERE token = ?", [sql.text(token)])?
+}
+
+pub fn now_epoch() -> i64  needs {  std.sys.Clock  }{
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000_000i64
+}
+
+pub fn count_transcodes_by_status(status: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM transcodes WHERE status = ?", [sql.text(status)])?
+}
+
+pub fn find_preset_by_name(name: str) -> Option<PresetRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<PresetRow>("SELECT * FROM presets WHERE name = ? COLLATE NOCASE", [sql.text(name)])?
+}

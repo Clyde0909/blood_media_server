@@ -1,0 +1,180 @@
+/// ZIP/CBZ comic reading without extraction. Parsed archives are cached in a bounded LRU.
+namespace media_server
+
+pub struct PageInfo {
+    pub name: str,
+    pub size: u64,
+    pub entry_index: u64,
+    pub ext: str,
+}
+
+pub struct ComicEntry {
+    pub media_id: i64,
+    pub archive: zip.Archive,
+    pub pages: Vec<PageInfo>,
+    pub bytes: u64,
+    pub last_used: u64,
+}
+
+pub struct ComicCache {
+    pub entries: Vec<ComicEntry>,
+    pub tick: u64,
+    pub max_total: u64,
+    pub max_count: u64,
+}
+
+pub enum ComicInfoOutcome {
+    Ok(Vec<PageInfo>),
+    Invalid(str),
+}
+
+pub enum ComicPageOutcome {
+    Ok(Vec<u8>, str),
+    Invalid(str),
+    NotFound,
+}
+
+pub fn new_comic_cache() -> ComicCache {
+    ComicCache {
+        entries: Vec.new(),
+        tick: 0u64,
+        max_total: 512u64 * 1024u64 * 1024u64,
+        max_count: 16u64,
+    }
+}
+
+pub fn comic_zip_options() -> zip.Options {
+    let opts = zip.Options.default()
+    opts.max_entries = 100_000u64
+    opts.max_archive_bytes = 8u64 * 1024u64 * 1024u64 * 1024u64
+    opts.max_entry_bytes = 1024u64 * 1024u64 * 1024u64
+    opts.max_inflated_bytes = 8u64 * 1024u64 * 1024u64 * 1024u64
+    opts.max_inflate_bytes = 512u64 * 1024u64 * 1024u64
+    opts
+}
+
+fn build_pages(archive: zip.Archive) -> Vec<PageInfo> {
+    let pages: Vec<PageInfo> = []
+    let entries = zip.Archive.entries(archive)
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        if name.len() == 0u64 { continue }
+        if name.ends_with("/") { continue }
+        let base = basename(name)
+        if base.len() == 0u64 { continue }
+        if name.starts_with("__MACOSX/") { continue }
+        if base.starts_with("._") || base.starts_with(".") { continue }
+        let ext = ext_of(name)
+        if !is_image_ext(ext) { continue }
+        pages.push(PageInfo {
+            name: name.clone(),
+            size: entries[i].uncompressed_size,
+            entry_index: i,
+            ext,
+        })
+    }
+    pages.sort_by { a, b => natural_cmp(a.name, b.name) }
+    pages
+}
+
+fn cache_ensure(mut c: ComicCache, media_id: i64, src_path: str) -> ComicInfoOutcome needs { std.sys.Fs } {
+    // already cached?
+    for i in 0..c.entries.len() {
+        if c.entries[i].media_id == media_id {
+            c.tick += 1u64
+            c.entries[i].last_used = c.tick
+            return ComicInfoOutcome.Ok(c.entries[i].pages.clone())
+        }
+    }
+    let raw = try { std.sys.Fs.read(src_path)? } catch { _ => return ComicInfoOutcome.Invalid("아카이브를 읽을 수 없습니다") }
+    let opts = comic_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { _ => return ComicInfoOutcome.Invalid("올바른 ZIP 파일이 아닙니다") }
+    let pages = build_pages(archive)
+    if pages.len() == 0u64 {
+        return ComicInfoOutcome.Invalid("아카이브에 이미지 페이지가 없습니다")
+    }
+    let new_bytes = raw.len()
+    // evict least-recently-used entries until under both bounds
+    while c.entries.len() > 0u64 {
+        let over_total = new_bytes + cache_used(c) > c.max_total
+        let over_count = c.entries.len() >= c.max_count
+        if !over_total && !over_count { break }
+        let oldest: u64 = 0u64
+        for i in 1..c.entries.len() {
+            if c.entries[i].last_used < c.entries[oldest].last_used { oldest = i }
+        }
+        let _ = c.entries.try_remove(oldest)
+    }
+    c.tick += 1u64
+    let tick = c.tick
+    // keep archive before moving into entry
+    let kept = archive
+    c.entries.push(ComicEntry {
+        media_id,
+        archive: kept,
+        pages: pages.clone(),
+        bytes: new_bytes,
+        last_used: tick,
+    })
+    ComicInfoOutcome.Ok(pages)
+}
+
+fn cache_used(c: ComicCache) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..c.entries.len() {
+        total += c.entries[i].bytes
+    }
+    total
+}
+
+fn cache_pages(c: ComicCache, media_id: i64) -> Option<Vec<PageInfo>> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].media_id == media_id {
+            return .Some(c.entries[i].pages.clone())
+        }
+    }
+    .None
+}
+
+pub fn comic_info(cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, media_id: i64, src_path: str)
+    -> ComicInfoOutcome needs { std.sys.Fs }
+{
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        let ensured = cache_ensure(mut c, media_id, src_path)
+        match ensured {
+            .Invalid(msg) => .Invalid(msg),
+            .Ok(pages) => .Ok(pages),
+        }
+    })
+}
+
+pub fn comic_page(cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, media_id: i64, src_path: str, index: u64)
+    -> ComicPageOutcome needs { std.sys.Fs }
+{
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        let ensured = cache_ensure(mut c, media_id, src_path)
+        let pages = match ensured {
+            .Ok(p) => p.clone(),
+            .Invalid(msg) => return ComicPageOutcome.Invalid(msg),
+        }
+        if index >= pages.len() {
+            return ComicPageOutcome.NotFound
+        }
+        let page = pages[index]
+        let opts = comic_zip_options()
+        for i in 0..c.entries.len() {
+            if c.entries[i].media_id != media_id { continue }
+            let data = try { zip.Archive.bytes_at(c.entries[i].archive, page.entry_index, opts)? } catch { _ => return ComicPageOutcome.Invalid("페이지를 읽을 수 없습니다") }
+            let mime = mime_for("page${page.ext}")
+            return ComicPageOutcome.Ok(data, mime)
+        }
+        ComicPageOutcome.NotFound
+    })
+}
+
+pub fn validate_comic(path: str) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return false }
+    let opts = comic_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { _ => return false }
+    build_pages(archive).len() > 0u64
+}

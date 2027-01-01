@@ -1,0 +1,1203 @@
+/// HTTP routing, JSON API and request handlers.
+namespace media_server
+
+// ---------------------------------------------------------------- JSON shapes
+
+@derive(std.Json)
+pub struct ErrorOut {
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct OkOut {
+    pub ok: bool,
+}
+
+@derive(std.Json)
+pub struct AuthStatusOut {
+    pub required: bool,
+    pub authenticated: bool,
+}
+
+@derive(std.Json)
+pub struct LoginOut {
+    pub token: Option<str>,
+}
+
+@derive(std.Json)
+pub struct TagOut {
+    pub id: i64,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct TagCountOut {
+    pub id: i64,
+    pub name: str,
+    pub count: i64,
+}
+
+@derive(std.Json)
+pub struct TagsOut {
+    pub items: Vec<TagCountOut>,
+}
+
+@derive(std.Json)
+pub struct PresetOut {
+    pub id: i64,
+    pub name: str,
+    pub height: i64,
+    pub crf: i64,
+    pub audio_bitrate: i64,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct PresetsOut {
+    pub items: Vec<PresetOut>,
+}
+
+@derive(std.Json)
+pub struct SettingsOut {
+    pub auto_transcode: bool,
+    pub default_preset_id: Option<i64>,
+    pub transcode_concurrency: i64,
+    pub presets: Vec<PresetOut>,
+}
+
+@derive(std.Json)
+pub struct TranscodeOut {
+    pub id: i64,
+    pub media_id: i64,
+    pub preset_id: Option<i64>,
+    pub preset_name: str,
+    pub target_height: i64,
+    pub crf: i64,
+    pub audio_bitrate: i64,
+    pub status: str,
+    pub progress: f64,
+    pub error: Option<str>,
+    pub size: Option<i64>,
+    pub out_width: Option<i64>,
+    pub out_height: Option<i64>,
+    pub created_at: str,
+    pub started_at: Option<str>,
+    pub finished_at: Option<str>,
+    pub media_name: str,
+    pub media_kind: str,
+    pub media_duration: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct TranscodesOut {
+    pub items: Vec<TranscodeOut>,
+}
+
+@derive(std.Json)
+pub struct MediaOut {
+    pub id: i64,
+    pub name: str,
+    pub original_name: str,
+    pub kind: str,
+    pub ext: str,
+    pub mime: str,
+    pub size: i64,
+    pub duration: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub tags: Vec<TagOut>,
+    pub transcodes: Vec<TranscodeOut>,
+    pub page_count: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct MediaListOut {
+    pub items: Vec<MediaOut>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+@derive(std.Json)
+pub struct PageOut {
+    pub index: i64,
+    pub name: str,
+    pub size: i64,
+}
+
+@derive(std.Json)
+pub struct ComicInfoOut {
+    pub id: i64,
+    pub name: str,
+    pub page_count: i64,
+    pub pages: Vec<PageOut>,
+}
+
+@derive(std.Json)
+struct LoginBody {
+    password: str,
+}
+
+@derive(std.Json)
+struct RenameBody {
+    name: str,
+}
+
+@derive(std.Json)
+struct TagBody {
+    name: str,
+}
+
+@derive(std.Json)
+struct MediaTagsBody {
+    tag_ids: Vec<i64>,
+}
+
+@derive(std.Json)
+struct TagAttachBody {
+    tag_id: i64,
+}
+
+@derive(std.Json)
+struct TranscodeBody {
+    preset_id: Option<i64>,
+}
+
+@derive(std.Json)
+struct PresetBody {
+    name: str,
+    height: i64 = 720,
+    crf: i64 = 23,
+    audio_bitrate: i64 = 128,
+}
+
+@derive(std.Json)
+struct SettingsBody {
+    auto_transcode: Option<bool>,
+    default_preset_id: Option<i64>,
+    transcode_concurrency: Option<i64>,
+}
+
+// ---------------------------------------------------------------- response helpers
+
+fn error_response(status: u16, detail: str) -> HttpResponse {
+    let out = ErrorOut { detail: detail.clone() }
+    response_json(status, std.json.encode(out))
+}
+
+fn json_response<T: std.Json>(status: u16, value: T) -> HttpResponse {
+    response_json(status, std.json.encode(value))
+}
+
+fn ok_response() -> HttpResponse {
+    json_response(200u16, OkOut { ok: true })
+}
+
+fn decode_body<T: std.Json>(body: Vec<u8>) -> Option<T> {
+    let text = std.text.from_utf8_lossy(body.view_of())
+    let parsed: T = try { std.json.decode<T>(text)? } catch { _ => return .None }
+    .Some(parsed)
+}
+
+fn request_body_text(body: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(body.view_of()).clone()
+}
+
+fn has_null_default(raw: str) -> bool {
+    let compact = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' {
+            compact.push_byte(b)
+        }
+    }
+    let text = std.text.from_utf8_lossy(compact.view_of())
+    text.contains("\"default_preset_id\":null")
+}
+
+// ---------------------------------------------------------------- conversions
+
+fn to_preset_out(p: PresetRow) -> PresetOut {
+    PresetOut {
+        id: p.id, name: p.name.clone(), height: p.height, crf: p.crf,
+        audio_bitrate: p.audio_bitrate, created_at: p.created_at.clone(),
+    }
+}
+
+fn to_tag_out(t: TagBrief) -> TagOut {
+    TagOut { id: t.id, name: t.name.clone() }
+}
+
+fn to_transcode_out(t: TranscodeJoinedRow) -> TranscodeOut {
+    TranscodeOut {
+        id: t.id, media_id: t.media_id, preset_id: t.preset_id,
+        preset_name: t.preset_name.clone(), target_height: t.target_height,
+        crf: t.crf, audio_bitrate: t.audio_bitrate, status: t.status.clone(),
+        progress: t.progress, error: t.error.clone(), size: t.size,
+        out_width: t.out_width, out_height: t.out_height,
+        created_at: t.created_at.clone(), started_at: t.started_at.clone(),
+        finished_at: t.finished_at.clone(), media_name: t.media_name.clone(),
+        media_kind: t.media_kind.clone(), media_duration: t.media_duration,
+    }
+}
+
+fn media_out_base(move row: MediaRow) -> MediaOut needs { sql.Db } fails { sql.Error } {
+    let tags_raw = get_media_tags(row.id)?
+    let tags: Vec<TagOut> = []
+    for i in 0..tags_raw.len() {
+        tags.push(to_tag_out(tags_raw[i].clone()))
+    }
+    MediaOut {
+        id: row.id, name: row.name, original_name: row.original_name,
+        kind: row.kind, ext: row.ext, mime: row.mime, size: row.size,
+        duration: row.duration, width: row.width, height: row.height,
+        created_at: row.created_at, updated_at: row.updated_at,
+        tags, transcodes: Vec.new(), page_count: .None,
+    }
+}
+
+fn media_detail(id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> Option<MediaOut> needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let row = match get_media_row(id)? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let kind = row.kind.clone()
+    let rel_path = row.rel_path.clone()
+    let name = row.name.clone()
+    let out = media_out_base(move row)?
+    let list = list_transcodes(.None, .Some(id))?
+    let outs: Vec<TranscodeOut> = []
+    for i in 0..list.len() {
+        outs.push(to_transcode_out(list[i].clone()))
+    }
+    out.transcodes = outs
+    if kind == "comic" {
+        let src = path_join(data_dir, rel_path)
+        match comic_info(cache, id, src) {
+            .Ok(pages) => out.page_count = .Some(pages.len().to_i64()),
+            .Invalid(_) => out.page_count = .Some(0i64),
+        }
+    }
+    let _ = name
+    .Some(out)
+}
+
+fn settings_out() -> SettingsOut needs { sql.Db } fails { sql.Error } {
+    let s = get_settings()?
+    let raw = list_presets()?
+    let presets: Vec<PresetOut> = []
+    for i in 0..raw.len() {
+        presets.push(to_preset_out(raw[i].clone()))
+    }
+    SettingsOut {
+        auto_transcode: s.auto_transcode,
+        default_preset_id: s.default_preset_id,
+        transcode_concurrency: s.transcode_concurrency,
+        presets,
+    }
+}
+
+// ---------------------------------------------------------------- auth
+
+fn bearer_token(req: HttpRequest) -> Option<str> {
+    if header(req, "authorization") is .Some(v) {
+        let trimmed = v.trim().clone()
+        let lower = std.text.ascii_lower_str(trimmed)
+        if lower.starts_with("bearer ") {
+            return .Some(trimmed[7..trimmed.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+fn request_authenticated(req: HttpRequest) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if cookie_value(header(req, "cookie"), "ms_auth") is .Some(tok) {
+        if valid_session(tok)? { return true }
+    }
+    if bearer_token(req) is .Some(tok) {
+        if valid_session(tok)? { return true }
+    }
+    false
+}
+
+fn auth_required(password: str) -> bool {
+    password.len() > 0u64
+}
+
+// ---------------------------------------------------------------- static files
+
+fn serve_static(req: HttpRequest, rel: str) -> HttpResponse needs { std.sys.Fs } fails { std.sys.IoError } {
+    if rel.contains("..") || rel.contains("\\") || rel.starts_with("/") {
+        return error_response(404u16, "파일을 찾을 수 없습니다")
+    }
+    let file_path = path_join("static", rel)
+    let data = try { std.sys.Fs.read(file_path)? } catch { _ => return error_response(404u16, "파일을 찾을 수 없습니다") }
+    let mime = mime_for(rel)
+    let resp = response_bytes(200u16, mime, data)
+    let resp = if rel == "index.html" {
+        with_header(move resp, "Cache-Control", "no-cache")
+    } else {
+        with_header(move resp, "Cache-Control", "public, max-age=300")
+    }
+    let _ = req
+    resp
+}
+
+// ---------------------------------------------------------------- variants / ranges
+
+struct ResolvedVariant {
+    path: str,
+    mime: str,
+    filename: str,
+}
+
+fn resolve_variant(media_id: i64, variant: Option<str>, data_dir: str)
+    -> Option<ResolvedVariant> needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let row = match get_media_row(media_id)? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let is_original = match variant {
+        .None => true,
+        .Some(v) => v.len() == 0u64 || v == "original",
+    }
+    if is_original {
+        if row.rel_path.len() == 0u64 { return .None }
+        let path = path_join(data_dir, row.rel_path)
+        let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+        if !exists { return .None }
+        let mime = if row.mime.len() > 0u64 { row.mime } else { mime_for(row.original_name) }
+        return .Some(ResolvedVariant { path, mime, filename: row.original_name })
+    }
+    let variant_text = variant ?? ""
+    let tid = parse_i64_opt(variant_text) ?? return .None
+    let tr = match get_transcode_row(tid)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if tr.media_id != media_id || tr.status != "done" { return .None }
+    let rel = tr.rel_path ?? return .None
+    let path = path_join(data_dir, rel)
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if !exists { return .None }
+    let filename = "${row.name} (${tr.preset_name}).mp4"
+    .Some(ResolvedVariant { path, mime: "video/mp4", filename })
+}
+
+fn variant_response(req: HttpRequest, data_dir: str, media_id: i64, variant: Option<str>, inline: bool)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let resolved = match resolve_variant(media_id, variant, data_dir)? {
+        .Some(v) => v,
+        .None => return error_response(404u16, "파일을 찾을 수 없습니다"),
+    }
+    let st = try { std.sys.Fs.stat(resolved.path.clone())? } catch { _ => return error_response(404u16, "파일을 찾을 수 없습니다") }
+    let size = st.len
+    let disposition = if inline { "inline" } else { "attachment" }
+    let disposition_value = "${disposition}; filename*=UTF-8''${percent_encode(resolved.filename)}"
+    let range = parse_range(header(req, "range"), size)
+    match range {
+        .None => {
+            let resp = response_file(200u16, resolved.path, resolved.mime, 0u64, size)
+            let resp = with_header(move resp, "Accept-Ranges", "bytes")
+            let resp = with_header(move resp, "Content-Disposition", disposition_value)
+            let resp = with_header(move resp, "Cache-Control", "private, max-age=0, must-revalidate")
+            let _ = media_id
+            resp
+        },
+        .Satisfied { start, end } => {
+            let len = end - start + 1u64
+            let resp = response_file(206u16, resolved.path, resolved.mime, start, len)
+            let resp = with_header(move resp, "Accept-Ranges", "bytes")
+            let resp = with_header(move resp, "Content-Range", "bytes $start-$end/$size")
+            let resp = with_header(move resp, "Content-Disposition", disposition_value)
+            let resp = with_header(move resp, "Cache-Control", "private, max-age=0, must-revalidate")
+            resp
+        },
+        .Unsatisfiable => {
+            let resp = response_empty(416u16)
+            with_header(move resp, "Content-Range", "bytes */$size")
+        },
+    }
+}
+
+// ---------------------------------------------------------------- media handlers
+
+fn handle_list_media(req: HttpRequest)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let kind: Option<str> = query_param(req.query, "kind")
+    let tag_id: Option<i64> = if query_param(req.query, "tag_id") is .Some(v) { parse_i64_opt(v) } else { .None }
+    let q: Option<str> = query_param(req.query, "q")
+    let limit: i64 = if query_param(req.query, "limit") is .Some(v) { parse_u64_or(v, 60u64).to_i64() } else { 60i64 }
+    let offset: i64 = if query_param(req.query, "offset") is .Some(v) { parse_u64_or(v, 0u64).to_i64() } else { 0i64 }
+    let page = list_media(MediaQuery { kind, tag_id, q, limit, offset })?
+    let items: Vec<MediaOut> = []
+    for i in 0..page.items.len() {
+        items.push(media_out_base(page.items[i].clone())?)
+    }
+    let out = MediaListOut { items, total: page.total, limit, offset }
+    json_response(200u16, out)
+}
+
+fn upload_cleanup(data_dir: str, media_id: i64) needs { sql.Db, std.sys.Fs } {
+    let dir = path_join(data_dir, "uploads/${media_id}")
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+    let _ = try { delete_media_row(media_id)? } catch { _ => () }
+}
+
+fn handle_upload(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, data_dir: str,
+                 cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { std.sys.Net, std.sys.Fs, sql.Db, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, sql.Error }
+{
+    let raw_name: Option<str> = match header(req, "x-file-name") {
+        .Some(v) => percent_decode(v, false),
+        .None => query_param(req.query, "name"),
+    }
+    let mut_name = sanitize_filename(raw_name ?? "")
+    if mut_name.len() == 0u64 {
+        mut_name = "upload-${std.sys.Clock.wall().ns}.bin"
+    }
+    let filename = mut_name.clone()
+    let ext = ext_of(filename)
+    let ext = if sanitize_ext(ext) { ext } else { "" }
+    let mut_kind = classify_ext(ext)
+    let mime = mime_for(filename)
+    let mut_display = stem_of(filename)
+    if mut_display.len() == 0u64 { mut_display = filename.clone() }
+    let display = mut_display.clone()
+
+    let media_id = create_media(display, filename, mut_kind, ext, mime)?
+    let upload_dir = path_join(data_dir, "uploads/${media_id}")
+    let _ = try { std.sys.Fs.make_dir_all(upload_dir)? } catch { _ => () }
+    let filename_part = if ext.len() > 0u64 { "original$ext" } else { "original" }
+    let path = path_join(upload_dir, filename_part)
+    let rel_path = "uploads/${media_id}/$filename_part"
+
+    if expects_continue(req) { send_continue(fd) }
+    let outcome = try { stream_upload(mut reader, req, path.clone())? } catch { _ => {
+        upload_cleanup(data_dir, media_id)
+        return error_response(500u16, "업로드에 실패했습니다")
+    } }
+    let total: u64 = match outcome {
+        .Ok(n) => n,
+        .Bad => {
+            upload_cleanup(data_dir, media_id)
+            return error_response(400u16, "잘못된 요청 본문입니다")
+        },
+        .Closed => {
+            upload_cleanup(data_dir, media_id)
+            return error_response(400u16, "업로드가 중단되었습니다")
+        },
+    }
+    if total == 0u64 {
+        upload_cleanup(data_dir, media_id)
+        return error_response(400u16, "빈 파일은 업로드할 수 없습니다")
+    }
+    let mut_kind2 = mut_kind
+    if mut_kind2 == "comic" && !validate_comic(path) {
+        mut_kind2 = "file"
+    }
+    update_media_file(media_id, rel_path, total.to_i64(), mut_kind2)?
+    if mut_kind2 == "video" || mut_kind2 == "image" {
+        let info = probe_media(path)
+        let dur: Option<f64> = if mut_kind2 == "video" { info.duration } else { .None }
+        update_media_probe(media_id, dur, info.width, info.height)?
+    }
+    if mut_kind2 == "video" {
+        let settings = get_settings()?
+        if settings.auto_transcode {
+            if settings.default_preset_id is .Some(pid) {
+                if get_preset(pid)? is .Some(preset) {
+                    let _ = create_transcode(media_id, preset)?
+                }
+            }
+        }
+    }
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(201u16, out),
+        .None => error_response(500u16, "업로드 결과를 읽을 수 없습니다"),
+    }
+}
+
+fn handle_get_media(media_id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_rename_media(media_id: i64, body: Vec<u8>, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let parsed: RenameBody = match decode_body<RenameBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let name = parsed.name.trim().clone()
+    if name.len() == 0u64 { return error_response(400u16, "이름을 입력하세요") }
+    if name.len() > 200u64 { return error_response(400u16, "이름은 200자 이하여야 합니다") }
+    if get_media_row(media_id)?.is_none() { return error_response(404u16, "미디어를 찾을 수 없습니다") }
+    rename_media(media_id, name)?
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_delete_media(media_id: i64, data_dir: str)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let row = match get_media_row(media_id)? {
+        .Some(r) => r,
+        .None => return error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+    let list = list_transcodes(.None, .Some(media_id))?
+    for i in 0..list.len() {
+        let st = list[i].status
+        if st == "pending" || st == "processing" {
+            mark_transcode_cancelled(list[i].id)?
+        }
+    }
+    let upload_dir = path_join(data_dir, "uploads/${media_id}")
+    let _ = try { std.sys.Fs.remove_tree(upload_dir)? } catch { _ => () }
+    let trans_dir = path_join(data_dir, "transcodes/${media_id}")
+    let _ = try { std.sys.Fs.remove_tree(trans_dir)? } catch { _ => () }
+    delete_media_row(media_id)?
+    let _ = row
+    ok_response()
+}
+
+// ---------------------------------------------------------------- comic handlers
+
+fn handle_comic_info(media_id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let row = match get_media_row(media_id)? {
+        .Some(r) => r,
+        .None => return error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+    if row.kind != "comic" { return error_response(400u16, "만화 아카이브가 아닙니다") }
+    let src = path_join(data_dir, row.rel_path)
+    match comic_info(cache, media_id, src) {
+        .Invalid(msg) => error_response(422u16, msg),
+        .Ok(pages) => {
+            let out_pages: Vec<PageOut> = []
+            for i in 0..pages.len() {
+                out_pages.push(PageOut { index: i.to_i64(), name: pages[i].name.clone(), size: pages[i].size.to_i64() })
+            }
+            json_response(200u16, ComicInfoOut {
+                id: media_id, name: row.name, page_count: pages.len().to_i64(), pages: out_pages,
+            })
+        },
+    }
+}
+
+fn handle_comic_page(media_id: i64, index: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    if index < 0i64 { return error_response(404u16, "페이지를 찾을 수 없습니다") }
+    let row = match get_media_row(media_id)? {
+        .Some(r) => r,
+        .None => return error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+    if row.kind != "comic" { return error_response(400u16, "만화 아카이브가 아닙니다") }
+    let src = path_join(data_dir, row.rel_path)
+    match comic_page(cache, media_id, src, index.to_u64()) {
+        .Invalid(msg) => error_response(404u16, msg),
+        .NotFound => error_response(404u16, "페이지를 찾을 수 없습니다"),
+        .Ok(data, mime) => {
+            let resp = response_bytes(200u16, mime, data)
+            with_header(move resp, "Cache-Control", "public, max-age=31536000, immutable")
+        },
+    }
+}
+
+// ---------------------------------------------------------------- transcode handlers
+
+fn handle_start_transcode(media_id: i64, body: Vec<u8>, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, data_dir: str)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let media = match get_media_row(media_id)? {
+        .Some(m) => m,
+        .None => return error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+    if media.kind != "video" { return error_response(400u16, "영상 파일만 인코딩할 수 있습니다") }
+    let parsed: TranscodeBody = match decode_body<TranscodeBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let settings = get_settings()?
+    let preset_id: Option<i64> = if parsed.preset_id is .Some(v) { .Some(v) } else { settings.default_preset_id }
+    let pid = match preset_id {
+        .Some(v) => v,
+        .None => return error_response(400u16, "인코딩 프리셋을 선택하세요"),
+    }
+    let preset = match get_preset(pid)? {
+        .Some(p) => p,
+        .None => return error_response(404u16, "인코딩 프리셋을 찾을 수 없습니다"),
+    }
+    let tr = create_transcode(media_id, preset)?
+    let _ = cache
+    let _ = data_dir
+    json_response(201u16, to_transcode_out(tr))
+}
+
+fn handle_list_transcodes(req: HttpRequest) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let status: Option<str> = match query_param(req.query, "status") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+        .None => .None,
+    }
+    let media_id: Option<i64> = match query_param(req.query, "media_id") {
+        .Some(v) => parse_i64_opt(v),
+        .None => .None,
+    }
+    let rows = list_transcodes(status, media_id)?
+    let items: Vec<TranscodeOut> = []
+    for i in 0..rows.len() {
+        items.push(to_transcode_out(rows[i].clone()))
+    }
+    json_response(200u16, TranscodesOut { items })
+}
+
+fn handle_get_transcode(tid: i64) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    match get_transcode_row(tid)? {
+        .Some(t) => json_response(200u16, to_transcode_out(t)),
+        .None => error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+}
+
+fn handle_cancel_transcode(tid: i64) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let row = match get_transcode_row(tid)? {
+        .Some(t) => t,
+        .None => return error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+    if row.status != "pending" && row.status != "processing" {
+        return error_response(409u16, "대기 또는 진행 중인 작업만 취소할 수 있습니다")
+    }
+    mark_transcode_cancelled(tid)?
+    match get_transcode_row(tid)? {
+        .Some(t) => json_response(200u16, to_transcode_out(t)),
+        .None => error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+}
+
+fn handle_retry_transcode(tid: i64) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let row = match get_transcode_row(tid)? {
+        .Some(t) => t,
+        .None => return error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+    let _ = row
+    if !retry_transcode(tid)? {
+        return error_response(409u16, "실패 또는 취소된 작업만 재시도할 수 있습니다")
+    }
+    match get_transcode_row(tid)? {
+        .Some(t) => json_response(200u16, to_transcode_out(t)),
+        .None => error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+}
+
+fn handle_delete_transcode(tid: i64, data_dir: str)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let row = match get_transcode_row(tid)? {
+        .Some(t) => t,
+        .None => return error_response(404u16, "작업을 찾을 수 없습니다"),
+    }
+    if row.status == "pending" || row.status == "processing" {
+        return error_response(409u16, "진행 중인 작업은 먼저 취소하세요")
+    }
+    if row.rel_path is .Some(rel) {
+        let p = path_join(data_dir, rel)
+        let _ = try { std.sys.Fs.remove(p)? } catch { _ => () }
+    }
+    delete_transcode_row(tid)?
+    ok_response()
+}
+
+// ---------------------------------------------------------------- tag handlers
+
+fn handle_list_tags() -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let rows = list_tags()?
+    let items: Vec<TagCountOut> = []
+    for i in 0..rows.len() {
+        items.push(TagCountOut { id: rows[i].id, name: rows[i].name.clone(), count: rows[i].count })
+    }
+    json_response(200u16, TagsOut { items })
+}
+
+fn handle_create_tag(body: Vec<u8>) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parsed: TagBody = match decode_body<TagBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let name = parsed.name.trim().clone()
+    if name.len() == 0u64 { return error_response(409u16, "태그 이름을 입력하세요") }
+    if name.len() > 50u64 { return error_response(409u16, "태그는 50자 이하여야 합니다") }
+    if find_tag_by_name(name.clone())?.is_some() {
+        return error_response(409u16, "이미 존재하는 태그입니다")
+    }
+    let tag = create_tag(name)?
+    json_response(201u16, TagCountOut { id: tag.id, name: tag.name, count: 0i64 })
+}
+
+fn handle_delete_tag(tag_id: i64) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    if get_tag(tag_id)?.is_none() { return error_response(404u16, "태그를 찾을 수 없습니다") }
+    delete_tag(tag_id)?
+    ok_response()
+}
+
+fn handle_replace_tags(media_id: i64, body: Vec<u8>, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    if get_media_row(media_id)?.is_none() { return error_response(404u16, "미디어를 찾을 수 없습니다") }
+    let parsed: MediaTagsBody = match decode_body<MediaTagsBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let ids: Vec<i64> = []
+    for i in 0..parsed.tag_ids.len() {
+        let tid = parsed.tag_ids[i]
+        if get_tag(tid)?.is_none() { return error_response(400u16, "존재하지 않는 태그가 포함되어 있습니다") }
+        if !ids.contains(tid) { ids.push(tid) }
+    }
+    set_media_tags(media_id, ids)?
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_attach_tag(media_id: i64, body: Vec<u8>, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    if get_media_row(media_id)?.is_none() { return error_response(404u16, "미디어를 찾을 수 없습니다") }
+    let parsed: TagAttachBody = match decode_body<TagAttachBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    if get_tag(parsed.tag_id)?.is_none() { return error_response(400u16, "존재하지 않는 태그입니다") }
+    let current = get_media_tags(media_id)?
+    let ids: Vec<i64> = []
+    for i in 0..current.len() {
+        if current[i].id != parsed.tag_id { ids.push(current[i].id) }
+    }
+    ids.push(parsed.tag_id)
+    set_media_tags(media_id, ids)?
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_detach_tag(media_id: i64, tag_id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    if get_media_row(media_id)?.is_none() { return error_response(404u16, "미디어를 찾을 수 없습니다") }
+    let current = get_media_tags(media_id)?
+    let ids: Vec<i64> = []
+    for i in 0..current.len() {
+        if current[i].id != tag_id { ids.push(current[i].id) }
+    }
+    set_media_tags(media_id, ids)?
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
+}
+
+// ---------------------------------------------------------------- preset / settings handlers
+
+fn validate_preset_body(parsed: PresetBody) -> Result<(str, i64, i64, i64), str> {
+    let name = parsed.name.trim().clone()
+    if name.len() == 0u64 { return .Err("프리셋 이름을 입력하세요".clone()) }
+    if name.len() > 50u64 { return .Err("프리셋 이름은 50자 이하여야 합니다".clone()) }
+    let height = parsed.height
+    if height != 0i64 && (height < 144i64 || height > 4320i64) {
+        return .Err("세로 해상도는 144~4320 또는 0(원본 유지)이어야 합니다".clone())
+    }
+    if height != 0i64 && height % 2i64 != 0i64 {
+        return .Err("세로 해상도는 짝수여야 합니다".clone())
+    }
+    let crf = parsed.crf
+    if crf < 0i64 || crf > 51i64 { return .Err("CRF는 0~51 사이여야 합니다".clone()) }
+    let audio = parsed.audio_bitrate
+    if audio < 32i64 || audio > 512i64 { return .Err("오디오 비트레이트는 32~512 kbps 사이여야 합니다".clone()) }
+    .Ok((name, height, crf, audio))
+}
+
+fn handle_list_presets() -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let rows = list_presets()?
+    let items: Vec<PresetOut> = []
+    for i in 0..rows.len() {
+        items.push(to_preset_out(rows[i].clone()))
+    }
+    json_response(200u16, PresetsOut { items })
+}
+
+fn handle_create_preset(body: Vec<u8>) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parsed: PresetBody = match decode_body<PresetBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let (name, height, crf, audio) = match validate_preset_body(parsed) {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400u16, msg),
+    }
+    if find_preset_by_name(name.clone())?.is_some() {
+        return error_response(409u16, "이미 존재하는 프리셋 이름입니다")
+    }
+    let created = create_preset(name, height, crf, audio)?
+    json_response(201u16, to_preset_out(created))
+}
+
+fn handle_update_preset(preset_id: i64, body: Vec<u8>) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let parsed: PresetBody = match decode_body<PresetBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let (name, height, crf, audio) = match validate_preset_body(parsed) {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400u16, msg),
+    }
+    if get_preset(preset_id)?.is_none() { return error_response(404u16, "프리셋을 찾을 수 없습니다") }
+    if find_preset_by_name(name.clone())? is .Some(other) {
+        if other.id != preset_id { return error_response(409u16, "이미 존재하는 프리셋 이름입니다") }
+    }
+    match update_preset(preset_id, name, height, crf, audio)? {
+        .Some(p) => json_response(200u16, to_preset_out(p)),
+        .None => error_response(404u16, "프리셋을 찾을 수 없습니다"),
+    }
+}
+
+fn handle_delete_preset(preset_id: i64) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    if get_preset(preset_id)?.is_none() { return error_response(404u16, "프리셋을 찾을 수 없습니다") }
+    delete_preset(preset_id)?
+    ok_response()
+}
+
+fn handle_update_settings(body: Vec<u8>) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let raw = request_body_text(body.clone())
+    let parsed: SettingsBody = match decode_body<SettingsBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let clear_default = has_null_default(raw)
+    if parsed.transcode_concurrency is .Some(conc) {
+        if conc < 1i64 || conc > 8i64 { return error_response(400u16, "동시 인코딩 수는 1~8 사이여야 합니다") }
+    }
+    if !clear_default && parsed.default_preset_id is .Some(pid) {
+        if get_preset(pid)?.is_none() { return error_response(404u16, "존재하지 않는 프리셋입니다") }
+    }
+    if parsed.auto_transcode is .Some(auto) {
+        set_setting("auto_transcode", if auto { "1" } else { "0" })?
+    }
+    if parsed.transcode_concurrency is .Some(conc) {
+        set_setting("transcode_concurrency", "${conc}")?
+    }
+    if clear_default {
+        set_setting("default_preset_id", "")?
+    } else if parsed.default_preset_id is .Some(pid) {
+        set_setting("default_preset_id", "${pid}")?
+    }
+    json_response(200u16, settings_out()?)
+}
+
+// ---------------------------------------------------------------- auth handlers
+
+fn handle_login(body: Vec<u8>, password: str) -> HttpResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let parsed: LoginBody = match decode_body<LoginBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    if !auth_required(password) {
+        return json_response(200u16, LoginOut { token: .None })
+    }
+    if parsed.password != password {
+        return error_response(401u16, "비밀번호가 올바르지 않습니다")
+    }
+    let token = random_hex(32u64)
+    let expires = now_epoch() + 60i64 * 60i64 * 24i64 * 30i64
+    create_session(token.clone(), expires)?
+    let resp = json_response(200u16, LoginOut { token: .Some(token.clone()) })
+    let cookie = "ms_auth=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+    with_header(move resp, "Set-Cookie", cookie)
+}
+
+fn handle_logout(req: HttpRequest) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if cookie_value(header(req, "cookie"), "ms_auth") is .Some(tok) {
+        delete_session(tok)?
+    }
+    let resp = ok_response()
+    with_header(move resp, "Set-Cookie", "ms_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn handle_auth_status(req: HttpRequest, password: str) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let required = auth_required(password)
+    let authenticated = if !required { true } else { request_authenticated(req)? }
+    json_response(200u16, AuthStatusOut { required, authenticated })
+}
+
+// ---------------------------------------------------------------- routing
+
+fn segments_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].len() > 0u64 {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+fn parse_id(text: str) -> Option<i64> {
+    parse_i64_opt(text)
+}
+
+fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, data_dir: str,
+                 cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, password: str)
+    -> HttpResponse needs { std.sys.Net, std.sys.Fs, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Random }
+       fails { std.sys.IoError, sql.Error }
+{
+    // static frontend
+    if req.path == "/" {
+        if req.method == "GET" || req.method == "HEAD" {
+            return serve_static(req, "index.html")?
+        }
+        return error_response(405u16, "Method Not Allowed")
+    }
+    if req.path.starts_with("/static/") {
+        if req.method == "GET" || req.method == "HEAD" {
+            let rel = req.path[8..req.path.len()].clone()
+            return serve_static(req, rel)?
+        }
+        return error_response(405u16, "Method Not Allowed")
+    }
+
+    let is_api = req.path.starts_with("/api/")
+    if is_api {
+        let public = req.path == "/api/health" || req.path == "/api/auth/status"
+            || req.path == "/api/login" || req.path == "/api/logout"
+        if !public && auth_required(password) && !request_authenticated(req)? {
+            return error_response(401u16, "인증이 필요합니다")
+        }
+    }
+
+    // read small request bodies up front (uploads stream separately)
+    let is_upload = req.method == "POST" && req.path == "/api/media/upload"
+    if is_api && !is_upload {
+        let chunked = is_chunked(req)
+        let cl_result = content_length(req)
+        let has_cl: Option<u64> = match cl_result {
+            .Ok(v) => v,
+            .Err(_) => return error_response(400u16, "잘못된 Content-Length 헤더입니다"),
+        }
+        let wants_body = chunked || (has_cl is .Some(n) && n > 0u64)
+        if wants_body {
+            if expects_continue(req) { send_continue(fd) }
+            match read_small_body(mut reader, req, 2_000_000u64) {
+                .Ok(body) => req.body = body,
+                .TooLarge => return error_response(413u16, "요청 본문이 너무 큽니다"),
+                .Bad => return error_response(400u16, "잘못된 요청 본문입니다"),
+                .Closed => return error_response(400u16, "요청 본문이 중단되었습니다"),
+            }
+        }
+    }
+
+    // public auth/health endpoints
+    if req.path == "/api/health" && req.method == "GET" {
+        return json_response(200u16, OkOut { ok: true })
+    }
+    if req.path == "/api/auth/status" && req.method == "GET" {
+        return handle_auth_status(req, password)?
+    }
+    if req.path == "/api/login" && req.method == "POST" {
+        let body = req.body.clone()
+        return handle_login(body, password)?
+    }
+    if req.path == "/api/logout" && req.method == "POST" {
+        return handle_logout(req)?
+    }
+    if is_upload {
+        return handle_upload(mut reader, mut req, fd, data_dir, cache)?
+    }
+
+    let segs = segments_of(req.path)
+    if segs.len() == 0u64 || segs[0] != "api" {
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/media...
+    if segs.len() >= 2u64 && segs[1] == "media" {
+        if segs.len() == 2u64 && req.method == "GET" {
+            return handle_list_media(req)?
+        }
+        if segs.len() >= 3u64 {
+            if segs.len() == 3u64 {
+                let media_id = parse_id(segs[2]) ?? return error_response(404u16, "미디어를 찾을 수 없습니다")
+                if req.method == "GET" {
+                    return handle_get_media(media_id, data_dir, cache)?
+                }
+                if req.method == "PATCH" {
+                    let body = req.body.clone()
+                    return handle_rename_media(media_id, body, data_dir, cache)?
+                }
+                if req.method == "DELETE" {
+                    return handle_delete_media(media_id, data_dir)?
+                }
+            }
+            let media_id = parse_id(segs[2]) ?? return error_response(404u16, "미디어를 찾을 수 없습니다")
+            if segs.len() == 4u64 && segs[3] == "transcode" && req.method == "POST" {
+                let body = req.body.clone()
+                return handle_start_transcode(media_id, body, cache, data_dir)?
+            }
+            if segs.len() == 4u64 && segs[3] == "download" {
+                if req.method == "GET" || req.method == "HEAD" {
+                    let variant = query_param(req.query, "variant")
+                    return variant_response(req, data_dir, media_id, variant, false)?
+                }
+            }
+            if segs.len() == 4u64 && segs[3] == "tags" {
+                if req.method == "PUT" {
+                    let body = req.body.clone()
+                    return handle_replace_tags(media_id, body, data_dir, cache)?
+                }
+                if req.method == "POST" {
+                    let body = req.body.clone()
+                    return handle_attach_tag(media_id, body, data_dir, cache)?
+                }
+            }
+            if segs.len() == 5u64 && segs[3] == "tags" && req.method == "DELETE" {
+                let tag_id = parse_id(segs[4]) ?? return error_response(404u16, "태그를 찾을 수 없습니다")
+                return handle_detach_tag(media_id, tag_id, data_dir, cache)?
+            }
+            if segs.len() == 5u64 && segs[3] == "stream" {
+                if req.method == "GET" || req.method == "HEAD" {
+                    let variant: Option<str> = if segs[4] == "original" { .Some("original".clone()) } else { .Some(segs[4].clone()) }
+                    return variant_response(req, data_dir, media_id, variant, true)?
+                }
+            }
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/comics...
+    if segs.len() >= 2u64 && segs[1] == "comics" {
+        if segs.len() == 3u64 && req.method == "GET" {
+            let media_id = parse_id(segs[2]) ?? return error_response(404u16, "미디어를 찾을 수 없습니다")
+            return handle_comic_info(media_id, data_dir, cache)?
+        }
+        if segs.len() == 5u64 && segs[3] == "pages" && req.method == "GET" {
+            let media_id = parse_id(segs[2]) ?? return error_response(404u16, "미디어를 찾을 수 없습니다")
+            let index = parse_id(segs[4]) ?? return error_response(404u16, "페이지를 찾을 수 없습니다")
+            return handle_comic_page(media_id, index, data_dir, cache)?
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/transcodes...
+    if segs.len() >= 2u64 && segs[1] == "transcodes" {
+        if segs.len() == 2u64 && req.method == "GET" {
+            return handle_list_transcodes(req)?
+        }
+        if segs.len() >= 3u64 {
+            let tid = parse_id(segs[2]) ?? return error_response(404u16, "작업을 찾을 수 없습니다")
+            if segs.len() == 3u64 {
+                if req.method == "GET" { return handle_get_transcode(tid)? }
+                if req.method == "DELETE" { return handle_delete_transcode(tid, data_dir)? }
+            }
+            if segs.len() == 4u64 && req.method == "POST" {
+                if segs[3] == "cancel" { return handle_cancel_transcode(tid)? }
+                if segs[3] == "retry" { return handle_retry_transcode(tid)? }
+            }
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/tags...
+    if segs.len() >= 2u64 && segs[1] == "tags" {
+        if segs.len() == 2u64 {
+            if req.method == "GET" { return handle_list_tags()? }
+            if req.method == "POST" {
+                let body = req.body.clone()
+                return handle_create_tag(body)?
+            }
+        }
+        if segs.len() == 3u64 && req.method == "DELETE" {
+            let tag_id = parse_id(segs[2]) ?? return error_response(404u16, "태그를 찾을 수 없습니다")
+            return handle_delete_tag(tag_id)?
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/presets...
+    if segs.len() >= 2u64 && segs[1] == "presets" {
+        if segs.len() == 2u64 {
+            if req.method == "GET" { return handle_list_presets()? }
+            if req.method == "POST" {
+                let body = req.body.clone()
+                return handle_create_preset(body)?
+            }
+        }
+        if segs.len() == 3u64 {
+            let pid = parse_id(segs[2]) ?? return error_response(404u16, "프리셋을 찾을 수 없습니다")
+            if req.method == "PUT" {
+                let body = req.body.clone()
+                return handle_update_preset(pid, body)?
+            }
+            if req.method == "DELETE" {
+                return handle_delete_preset(pid)?
+            }
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/settings
+    if segs.len() == 2u64 && segs[1] == "settings" {
+        if req.method == "GET" { return json_response(200u16, settings_out()?) }
+        if req.method == "PUT" {
+            let body = req.body.clone()
+            return handle_update_settings(body)?
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    error_response(404u16, "Not Found")
+}
+
+// ---------------------------------------------------------------- connection entry
+
+pub fn serve_connection(move fd: std.os.Fd, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, password: str)
+    -> () needs { std.sys.Net, std.sys.Fs, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    let reader = ConnReader { fd, rx: std.bytes.Bytes.with_capacity(65_536u64) }
+    defer std.sys.Net.close_quiet(move reader.fd)
+    match read_head(mut reader) {
+        .Closed => return,
+        .Bad(status) => {
+            let bad_req = HttpRequest {
+                method: "GET".clone(), path: "".clone(), query: "".clone(),
+                headers: Vec.new(), body: Vec.new(),
+            }
+            let resp = error_response(status, "잘못된 요청입니다")
+            let _ = try { send_response(reader.fd, bad_req, resp)? } catch { _ => () }
+            return
+        },
+        .Request(req) => {
+            let resp: HttpResponse = try {
+                route_request(mut reader, mut req, reader.fd, data_dir, cache, password)?
+            } catch {
+                _ => error_response(500u16, "서버 내부 오류가 발생했습니다"),
+            }
+            let _ = try { send_response(reader.fd, req, resp)? } catch { _ => () }
+        },
+    }
+}

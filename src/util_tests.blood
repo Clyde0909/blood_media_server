@@ -1,0 +1,71 @@
+namespace media_server
+
+test "natural comparison orders page numbers numerically" {
+    assert natural_cmp("ch1/page1.png", "ch1/page2.png") == std.Ordering.Less
+    assert natural_cmp("ch1/page2.png", "ch1/page10.png") == std.Ordering.Less
+    assert natural_cmp("ch1/page10.png", "ch1/page2.png") == std.Ordering.Greater
+    assert natural_cmp("Page01.JPG", "page1.jpg") == std.Ordering.Equal
+}
+
+test "range parsing handles explicit, open and suffix ranges" {
+    match parse_range(.Some("bytes=0-99"), 1000u64) {
+        .Satisfied { start, end } => {
+            assert start == 0u64
+            assert end == 99u64
+        },
+        _ => assert false,
+    }
+    match parse_range(.Some("bytes=100-"), 1000u64) {
+        .Satisfied { start, end } => {
+            assert start == 100u64
+            assert end == 999u64
+        },
+        _ => assert false,
+    }
+    match parse_range(.Some("bytes=-50"), 1000u64) {
+        .Satisfied { start, end } => {
+            assert start == 950u64
+            assert end == 999u64
+        },
+        _ => assert false,
+    }
+    match parse_range(.Some("bytes=5000-"), 1000u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    }
+    match parse_range(.None, 1000u64) {
+        .None => (),
+        _ => assert false,
+    }
+}
+
+test "filename sanitization keeps unicode and strips path and control bytes" {
+    assert sanitize_filename("../../만화 1.zip") == "만화 1.zip"
+    assert sanitize_filename("dir\\sub\\비디오.mp4") == "비디오.mp4"
+    assert sanitize_filename("  ") == ""
+    assert sanitize_ext(".mp4")
+    assert !sanitize_ext(".MP4")
+    assert !sanitize_ext("mp4")
+}
+
+test "percent decoding and query parameters handle utf-8 names" {
+    let encoded = percent_encode("한글 파일.zip")
+    assert percent_decode(encoded, false) == .Some("한글 파일.zip")
+    assert query_param("kind=comic&q=%ED%95%9C%EA%B8%80+%ED%8C%8C%EC%9D%BC", "q") == .Some("한글 파일")
+    assert query_param("kind=comic", "missing") == .None
+}
+
+test "extension classification and mime types" {
+    assert classify_ext(".cbz") == "comic"
+    assert classify_ext(".mp4") == "video"
+    assert classify_ext(".png") == "image"
+    assert classify_ext(".bin") == "file"
+    assert mime_for("poster.PNG") == "image/png"
+    assert mime_for("archive.cbz") == "application/octet-stream"
+}
+
+test "cookie parsing picks the requested cookie" {
+    assert cookie_value(.Some("a=1; ms_auth=token123; b=2"), "ms_auth") == .Some("token123")
+    assert cookie_value(.Some("a=1"), "ms_auth") == .None
+    assert cookie_value(.None, "ms_auth") == .None
+}

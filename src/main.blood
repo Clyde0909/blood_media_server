@@ -1,0 +1,145 @@
+/// Entry point: startup, accept loop, connection/job threads.
+namespace media_server
+
+struct ConnArg {
+    fd: std.os.Fd,
+    data_dir: str,
+    cache: std.sync.Shared<std.sync.Mutex<ComicCache>>,
+    password: str,
+}
+
+fn conn_with_db(move fd: std.os.Fd, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<ComicCache>>, password: str)
+    -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { sql.Error }
+{
+    errdefer std.sys.Net.close_quiet(move fd)
+    let db_path = path_join(data_dir.clone(), "media.db")
+    provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+        serve_connection(move fd, data_dir, cache, password)
+    }
+}
+
+fn conn_entry(move arg: ConnArg) -> ()
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let ConnArg { fd, data_dir, cache, password } = move arg
+    defer std.sync.Shared.release_mutex(move cache)
+    let ok: bool = try {
+        conn_with_db(move fd, data_dir, cache, password)?
+        true
+    } catch { _ => false }
+    let _ = ok
+}
+
+fn sweep_conn_threads(mut threads: Vec<std.sys.Thread<()>>) {
+    let i: u64 = 0u64
+    while i < threads.len_linear() {
+        let finished = std.sys.Thread.is_finished(threads.view_linear()[i])
+        if finished {
+            match threads.try_remove(i) {
+                .Some(handle) => std.sys.Thread.join(move handle),
+                .None => break,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn join_threads(move threads: Vec<std.sys.Thread<()>>) {
+    Vec.drain_with<std.sys.Thread<()>>(move threads) { move h => std.sys.Thread.join(move h) }
+}
+
+fn shutdown_jobs() needs { sql.Db, std.sys.Process } {
+    let pids = try { processing_pid_list()? } catch { _ => [] }
+    for i in 0..pids.len() {
+        let pid = pids[i]
+        if pid > 0i64 {
+            let _ = try { std.sys.Process.kill(pid.to_u64(), 15)? } catch { _ => () }
+        }
+    }
+    let _ = try { reset_processing_to_pending()? } catch { _ => () }
+}
+
+pub fn main() needs { std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.Host } {
+        let data_dir = std.sys.Env.var("MEDIA_DATA_DIR") ?? "data"
+        std.sys.Fs.make_dir_all(data_dir.clone())?
+        std.sys.Fs.make_dir_all(path_join(data_dir.clone(), "uploads"))?
+        std.sys.Fs.make_dir_all(path_join(data_dir.clone(), "transcodes"))?
+        let db_path = path_join(data_dir.clone(), "media.db")
+        let port = parse_u64_or(std.sys.Env.var("PORT") ?? "8000", 8000u64).to_u16()
+        let host = std.sys.Env.var("HOST") ?? "0.0.0.0"
+        let ip_bits: u32 = if host == "127.0.0.1" || host == "localhost" { 2130706433u32 } else { 0u32 }
+        let password = std.sys.Env.var("MEDIA_SERVER_PASSWORD") ?? ""
+
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_db()?
+
+            let cache = std.sync.Shared.new_mutex<ComicCache>(new_comic_cache())
+            defer std.sync.Shared.release_mutex(move cache)
+
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port),
+                std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+            let watcher = std.sys.Signals.open([.Int, .Term])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+
+            let conns = Vec.new_linear<std.sys.Thread<()>>()
+            defer join_threads(move conns)
+            let jobs = Vec.new_linear<std.sys.Thread<()>>()
+            defer join_threads(move jobs)
+
+            std.sys.Stdio.eprintln("Media Server listening on http://${host}:${port}")
+            let events: Vec<std.sys.PollEvent> = []
+            let running = true
+            while running {
+                let sig = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+                if sig is .Some(_) {
+                    running = false
+                    break
+                }
+                sweep_conn_threads(mut conns)
+                dispatch_pending_jobs(mut jobs, data_dir.clone())?
+
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000u64))? } catch { _ => 0u64 }
+                for i in 0..events.len() {
+                    if events[i].token.raw != 1u64 { continue }
+                    loop {
+                        let accepted = try { std.sys.Net.accept_nonblocking(listener)? } catch { _ => {
+                            let done = true
+                            if done { break }
+                            break
+                        } }
+                        let client_fd = accepted
+                        let blocking_set = try { std.sys.Net.set_nonblocking(client_fd, false)?; true } catch { _ => false }
+                        if !blocking_set {
+                            std.sys.Net.close_quiet(move client_fd)
+                            continue
+                        }
+                        let arg = ConnArg { fd: client_fd, data_dir: data_dir.clone(), cache: cache.share(), password: password.clone() }
+                        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("http-conn") }, conn_entry) {
+                            .Ok(handle) => conns.push_linear(move handle),
+                            .Err(err) => {
+                                let std.sys.Thread.SpawnError { arg, error: _ } = move err
+                                let ConnArg { fd, cache: c, .. } = move arg
+                                std.sys.Net.close_quiet(move fd)
+                                std.sync.Shared.release_mutex(move c)
+                            },
+                        }
+                    }
+                }
+            }
+
+            shutdown_jobs()
+            std.sys.Stdio.eprintln("Media Server shutting down")
+        }
+    }
+}

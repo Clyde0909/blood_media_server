@@ -1,0 +1,357 @@
+/// Small pure helpers shared across the server.
+namespace media_server
+
+pub const VIDEO_EXTS: [str; 16] = [
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv",
+    ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp", ".ogv", ".divx", ".vob",
+]
+
+pub const COMIC_EXTS: [str; 2] = [".zip", ".cbz"]
+
+pub const IMAGE_EXTS: [str; 10] = [
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".jfif", ".tif", ".tiff",
+]
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if a.ends_with("/") { return "$a$b" }
+    "$a/$b"
+}
+
+pub fn basename(path: str) -> str {
+    let name = path.clone()
+    if name.contains("\\") {
+        name = name.replace("\\", "/")
+    }
+    let parts = name.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn ext_of(name: str) -> str {
+    let base = basename(name)
+    let dot = try { std.text.rfind(base, ".")? } catch { std.NotFound { .. } => return "" }
+    if dot == 0u64 { return "" }
+    let ext = base[dot..base.len()].clone()
+    std.text.ascii_lower_str(ext)
+}
+
+pub fn stem_of(name: str) -> str {
+    let base = basename(name)
+    let dot = try { std.text.rfind(base, ".")? } catch { std.NotFound { .. } => return base.clone() }
+    if dot == 0u64 { return base.clone() }
+    base[0..dot].clone()
+}
+
+pub fn has_ext(ext: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if ext == list[i] { return true }
+    }
+    false
+}
+
+pub fn classify_ext(ext: str) -> str {
+    if has_ext(ext, COMIC_EXTS) { return "comic" }
+    if has_ext(ext, VIDEO_EXTS) { return "video" }
+    if has_ext(ext, IMAGE_EXTS) { return "image" }
+    "file"
+}
+
+pub fn mime_for(filename: str) -> str {
+    let ext = ext_of(filename)
+    if ext == ".html" || ext == ".htm" { return "text/html; charset=utf-8" }
+    if ext == ".css" { return "text/css; charset=utf-8" }
+    if ext == ".js" { return "text/javascript; charset=utf-8" }
+    if ext == ".json" { return "application/json; charset=utf-8" }
+    if ext == ".svg" { return "image/svg+xml" }
+    if ext == ".jpg" || ext == ".jpeg" || ext == ".jfif" { return "image/jpeg" }
+    if ext == ".png" { return "image/png" }
+    if ext == ".gif" { return "image/gif" }
+    if ext == ".webp" { return "image/webp" }
+    if ext == ".bmp" { return "image/bmp" }
+    if ext == ".avif" { return "image/avif" }
+    if ext == ".tif" || ext == ".tiff" { return "image/tiff" }
+    if ext == ".mp4" || ext == ".m4v" { return "video/mp4" }
+    if ext == ".mkv" { return "video/x-matroska" }
+    if ext == ".webm" { return "video/webm" }
+    if ext == ".mov" { return "video/quicktime" }
+    if ext == ".avi" { return "video/x-msvideo" }
+    if ext == ".wmv" { return "video/x-ms-wmv" }
+    if ext == ".flv" { return "video/x-flv" }
+    if ext == ".ts" || ext == ".m2ts" { return "video/mp2t" }
+    if ext == ".mpg" || ext == ".mpeg" { return "video/mpeg" }
+    if ext == ".3gp" { return "video/3gpp" }
+    if ext == ".ogv" { return "video/ogg" }
+    if ext == ".zip" { return "application/zip" }
+    if ext == ".txt" { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn is_image_ext(ext: str) -> bool {
+    has_ext(ext, IMAGE_EXTS)
+}
+
+pub fn percent_encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+pub fn percent_decode(s: str, plus_as_space: bool) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '%' {
+            if i + 2u64 >= n { return .None }
+            let hi: u8 = hex_val(s.byte(i + 1u64)) ?? 255u8
+            let lo: u8 = hex_val(s.byte(i + 2u64)) ?? 255u8
+            if hi == 255u8 || lo == 255u8 { return .None }
+            out.push_byte((hi * 16u8) + lo)
+            i += 3u64
+        } else if b == '+' && plus_as_space {
+            out.push_byte(' ')
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { .Some(std.text.from_utf8(std.bytes.Bytes.into_vec(move out))?) } catch { _ => .None }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a') + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A') + 10u8) }
+    .None
+}
+
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.len() == 0 { return .None }
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair.len() == 0 { continue }
+        let name = try { std.text.split_once(pair, "=")?.before } catch { std.NotFound { .. } => pair }
+        let raw_val = try { std.text.split_once(pair, "=")?.after } catch { std.NotFound { .. } => "" }
+        let dec_name = percent_decode(name, true) ?? ""
+        if dec_name == key {
+            return percent_decode(raw_val, true)
+        }
+    }
+    .None
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s.trim()) ?? fallback
+}
+
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) ?? fallback
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+}
+
+pub fn now_iso() -> str  needs {  std.sys.Clock  }{
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Natural filename comparison: digit runs compare numerically.
+pub fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na: u64 = la.len()
+    let nb: u64 = lb.len()
+    while ia < na && ib < nb {
+        let ca = la.byte(ia)
+        let cb = lb.byte(ib)
+        if is_digit(ca) && is_digit(cb) {
+            let sa = ia
+            let sb = ib
+            while ia < na && is_digit(la.byte(ia)) { ia += 1u64 }
+            while ib < nb && is_digit(lb.byte(ib)) { ib += 1u64 }
+            let za = sa
+            let zb = sb
+            while za < ia && la.byte(za) == '0' && za + 1u64 < ia { za += 1u64 }
+            while zb < ib && lb.byte(zb) == '0' && zb + 1u64 < ib { zb += 1u64 }
+            let lena = ia - za
+            let lenb = ib - zb
+            if lena != lenb {
+                return if lena < lenb { std.Ordering.Less } else { std.Ordering.Greater }
+            }
+            let k: u64 = 0u64
+            while k < lena {
+                let da = la.byte(za + k)
+                let db = lb.byte(zb + k)
+                if da != db {
+                    return if da < db { std.Ordering.Less } else { std.Ordering.Greater }
+                }
+                k += 1u64
+            }
+        } else {
+            if ca != cb {
+                return if ca < cb { std.Ordering.Less } else { std.Ordering.Greater }
+            }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if ia < na { return std.Ordering.Greater }
+    if ib < nb { return std.Ordering.Less }
+    std.Ordering.Equal
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub enum RangeResult {
+    None,
+    Satisfied { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+/// Parses one HTTP Range header (bytes=...) against a representation of `size` bytes.
+pub fn parse_range(header: Option<str>, size: u64) -> RangeResult {
+    let raw = match header {
+        .Some(v) => v.trim(),
+        .None => return RangeResult.None,
+    }
+    if raw.len() == 0 { return RangeResult.None }
+    if !std.text.ascii_lower_str(raw).starts_with("bytes=") {
+        return RangeResult.None
+    }
+    let spec_all = raw[6..raw.len()].clone()
+    let specs = spec_all.split(",")
+    if specs.len() == 0 { return RangeResult.Unsatisfiable }
+    let first = specs[0].trim()
+    let dash = try { std.text.find(first, "-")? } catch { std.NotFound { .. } => return RangeResult.Unsatisfiable }
+    let start_s = first[0..dash].trim()
+    let end_s = first[dash + 1u64..first.len()].trim()
+    if start_s.len() == 0 {
+        // suffix range: last N bytes
+        let suffix = parse_u64_opt(end_s) ?? return RangeResult.Unsatisfiable
+        if suffix == 0u64 || size == 0u64 { return RangeResult.Unsatisfiable }
+        let start = if suffix >= size { 0u64 } else { size - suffix }
+        return RangeResult.Satisfied { start, end: size - 1u64 }
+    }
+    let start = parse_u64_opt(start_s) ?? return RangeResult.Unsatisfiable
+    if start >= size { return RangeResult.Unsatisfiable }
+    let end: u64 = if end_s.len() == 0 {
+        size - 1u64
+    } else {
+        let e = parse_u64_opt(end_s) ?? return RangeResult.Unsatisfiable
+        if e < start { return RangeResult.Unsatisfiable }
+        if e >= size { size - 1u64 } else { e }
+    }
+    RangeResult.Satisfied { start, end }
+}
+
+pub fn cookie_value(header: Option<str>, name: str) -> Option<str> {
+    let raw = match header {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts = raw.split(";")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        let pair = try { std.text.split_once(part, "=")? } catch { std.NotFound { .. } => continue }
+        if pair.before.trim() == name {
+            return .Some(pair.after.trim().clone())
+        }
+    }
+    .None
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    let v = try { std.sys.Random.bytes(bytes)? } catch { _ => return "${std.sys.Clock.now()}-${std.sync.next_unique_id()}" }
+    let out = ""
+    for i in 0..v.len() {
+        let b: u8 = v[i]
+        out.push(hex2(b))
+    }
+    out
+}
+
+fn hex2(b: u8) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    let hi = (b >> 4u8) & 15u8
+    let lo = b & 15u8
+    out.push_byte(digits[hi.to_u64()])
+    out.push_byte(digits[lo.to_u64()])
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// Sanitizes an uploaded filename: basename only, no control chars.
+pub fn sanitize_filename(raw: str) -> str {
+    let name = raw.replace("\\", "/")
+    let parts = name.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { name.clone() }
+    let cleaned = std.bytes.Bytes.with_capacity(base.len())
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            cleaned.push_byte(b)
+        }
+    }
+    let cleaned_text = std.text.from_utf8_lossy(cleaned.view_of())
+    let trimmed = cleaned_text.trim().clone()
+    if trimmed.len() == 0 { return "" }
+    if trimmed.len() > 200u64 {
+        let ext = ext_of(trimmed)
+        let stem = stem_of(trimmed)
+        if ext.len() < 16u64 && sanitize_ext(ext.clone()) && ext.len() + 1u64 < 200u64 {
+            let keep = 200u64 - ext.len() - 1u64
+            let cut = std.num.min(stem.len(), keep)
+            let safe_cut = stem.floor_char_boundary(cut)
+            return "${stem[0..safe_cut]}$ext"
+        }
+        let cut = trimmed.floor_char_boundary(200u64)
+        return trimmed[0..cut].clone()
+    }
+    trimmed.clone()
+}
+
+pub fn sanitize_ext(ext: str) -> bool {
+    if ext.len() < 2u64 || ext.len() > 11u64 { return false }
+    if ext.byte(0) != '.' { return false }
+    for i in 1..ext.len() {
+        let b = ext.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn status_reason(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        206u16 => "Partial Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        416u16 => "Range Not Satisfiable",
+        422u16 => "Unprocessable Entity",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        _ => "OK",
+    }
+}

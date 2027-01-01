@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="app.title">Media Server</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236366f1'/><path d='M24 18v28l22-14z' fill='white'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="login-screen" class="login-screen hidden">
+    <form id="login-form" class="login-card">
+      <div class="brand big"><span class="logo">▶</span><span>MEDIA SERVER</span></div>
+      <p class="muted" data-i18n="auth.passwordPrompt">Enter your password</p>
+      <input id="login-password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-placeholder="auth.passwordPlaceholder" required>
+      <button type="submit" class="btn primary wide" data-i18n="auth.login">Log in</button>
+      <div id="login-error" class="form-error hidden"></div>
+      <select id="login-lang-select" class="lang-select" data-lang-select data-i18n-aria-label="settings.language" aria-label="Language"></select>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <div class="brand"><span class="logo">▶</span><span>MEDIA SERVER</span></div>
+      <nav class="nav" id="nav">
+        <button data-view="media" class="active" data-i18n="nav.media">Media</button>
+        <button data-view="comics" data-i18n="nav.comics">Comics</button>
+        <button data-view="jobs"><span data-i18n="nav.jobs">Encoding jobs</span> <span id="job-badge" class="badge hidden">0</span></button>
+        <button data-view="settings" data-i18n="nav.settings">Settings</button>
+      </nav>
+      <div class="top-actions">
+        <input id="search" class="search" type="search" placeholder="Search by name…" data-i18n-placeholder="nav.searchPlaceholder" autocomplete="off">
+        <select id="lang-select" class="lang-select" data-lang-select data-i18n-aria-label="settings.language" aria-label="Language"></select>
+        <button id="upload-btn" class="btn primary" data-i18n="nav.upload">+ Upload</button>
+        <button id="logout-btn" class="btn ghost hidden" data-i18n="auth.logout">Log out</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="view-media" class="view">
+        <div id="upload-panel" class="upload-panel hidden">
+          <div class="upload-head">
+            <strong data-i18n="upload.title">Upload</strong>
+            <span class="muted small" data-i18n="upload.subtitle">No size limit · Files stream directly from your browser</span>
+            <button id="upload-close" class="icon-btn" title="Close" data-i18n-title="upload.closeTitle">✕</button>
+          </div>
+          <div id="upload-list" class="upload-list"></div>
+        </div>
+
+        <div class="filters">
+          <div id="kind-filters" class="chips"></div>
+          <div id="tag-filters" class="chips"></div>
+        </div>
+        <div class="list-meta">
+          <span id="media-meta"></span>
+        </div>
+        <div id="media-grid" class="grid"></div>
+        <div id="comic-grid" class="grid hidden"></div>
+        <div id="media-empty" class="empty hidden">
+          <div class="empty-icon">▤</div>
+          <p id="media-empty-text" data-i18n="media.empty">No media uploaded yet.</p>
+        </div>
+        <div class="center">
+          <button id="load-more" class="btn hidden" data-i18n="media.loadMore">Load more</button>
+        </div>
+      </section>
+
+      <section id="view-comics" class="view hidden">
+        <div class="section-head">
+          <h2 data-i18n="comics.title">Comic archive</h2>
+          <span class="muted small" data-i18n="comics.subtitle">Read ZIP/CBZ files directly without extracting them</span>
+        </div>
+        <div id="comics-grid" class="grid"></div>
+        <div id="comics-empty" class="empty hidden">
+          <div class="empty-icon">▤</div>
+          <p data-i18n="comics.empty">No comic ZIP/CBZ files.</p>
+        </div>
+        <div class="center">
+          <button id="comics-load-more" class="btn hidden" data-i18n="media.loadMore">Load more</button>
+        </div>
+      </section>
+
+      <section id="view-jobs" class="view hidden">
+        <div class="section-head">
+          <h2 data-i18n="jobs.title">Encoding jobs</h2>
+          <button id="jobs-refresh" class="btn small" data-i18n="common.refresh">Refresh</button>
+        </div>
+        <div id="jobs-list" class="jobs-list"></div>
+        <div id="jobs-empty" class="empty hidden">
+          <div class="empty-icon">⚙</div>
+          <p data-i18n="jobs.empty">No encoding jobs.</p>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view hidden">
+        <div id="settings-root"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-box" data-i18n="upload.drop">Drop files to upload</div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="reader-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <input type="file" id="file-input" multiple hidden>
+
+  <script src="/static/i18n.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

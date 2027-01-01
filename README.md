@@ -1,0 +1,207 @@
+# Media Server (Blood)
+
+A self-hosted media server written in [Blood](https://github.com/anomalyco/blood) for ZIP/CBZ comic scans and video files.
+
+- **Instant comic reader** — Reads ZIP/CBZ archives page by page without extracting them (natural sorting, keyboard/swipe navigation, width/screen fit, next-page preloading).
+- **Asynchronous encoding** — Background ffmpeg job queue with editable quality presets (resolution, CRF, audio bitrate). Configure auto-encoding on upload, the default preset, and the number of concurrent encodes.
+- **Tag management** — Attach/remove tags per file, filter by tag, and search by name.
+- **Web upload/download** — Drag and drop, progress and speed display, and **no size limit**. Files stream from the browser to the server and are written to disk in chunks instead of being buffered in memory.
+- **Streaming playback** — Play original or encoded files with HTTP Range seeking, and download either variant.
+- **Job management** — Pending/processing/done/failed states with progress, plus cancel, retry, and result deletion. Processing jobs are reset to pending after a server restart.
+- **Optional password authentication** — Set `MEDIA_SERVER_PASSWORD` to require login (cookie or Bearer token).
+- **Dashboard i18n** — Korean, English, Spanish, and Japanese are supported; any other language falls back to English.
+
+## Requirements
+
+- Blood `0.0.30` toolchain (the build uses `std`, `zip`, `sql`, and `sql.sqlite` from `package.lock`)
+- Clang 16+ (required by the Blood compiler)
+- `ffmpeg` and `ffprobe` available on `PATH`
+
+The project dependencies are pinned in `package.lock`:
+
+- `zip` — ZIP/CBZ archive reading
+- `sql` + `sql.sqlite` — SQLite persistence via `bsqlite`
+
+## Build and run
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood check
+blood test
+blood build
+
+# Runs the built binary, rebuilding automatically when sources are newer.
+./run.sh
+
+# Custom bind address/port
+HOST=127.0.0.1 PORT=9000 ./run.sh
+
+# Password protection
+MEDIA_SERVER_PASSWORD=my-secret ./run.sh
+
+# Custom data directory (default: ./data)
+MEDIA_DATA_DIR=/mnt/media/data ./run.sh
+```
+
+Open `http://<server-address>:8000` in a browser.
+
+`blood build` produces `./media_server` in the project root. `./run.sh` checks whether the binary is missing or older than `src/`, `package.blood`, or `package.lock`, runs `blood build` if needed, and then executes the binary.
+
+### Environment variables
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `MEDIA_DATA_DIR` | Uploaded originals, encoded outputs, and SQLite database | `./data` |
+| `MEDIA_SERVER_PASSWORD` | When set, login is required | none |
+| `HOST` | Bind address (`127.0.0.1`/`localhost` bind loopback; otherwise all interfaces) | `0.0.0.0` |
+| `PORT` | Listen port | `8000` |
+
+### Reverse proxy
+
+Disable body size limits and request buffering so uploads remain unlimited and streamed.
+
+**nginx**
+
+```nginx
+server {
+    listen 80;
+    server_name media.example.com;
+    client_max_body_size 0;        # no upload size limit
+    proxy_request_buffering off;   # streaming uploads
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+## Usage
+
+1. **Upload** — Click `+ Upload` or drag files into the browser window. Multiple files can be selected (up to two parallel uploads).
+2. **Video** — Uploading a video queues an encoding job with the default preset when auto-encoding is enabled. Click a card to play the original or an encoded variant, queue additional encodes, edit tags, download, or delete.
+3. **Comics** — Click `Read` on a `.zip`/`.cbz` card to open the reader. Use `←`/`→`, `PageUp`/`PageDown`, `Space`, or swipe on mobile to turn pages; `Esc` closes the reader.
+4. **Encoding jobs** — Check progress and cancel, retry, or delete results. Completed outputs can be played and downloaded from the detail view.
+5. **Settings** — Configure auto-encoding, the default preset, concurrent encodes (1–8), preset CRUD, and tags.
+
+The preset `vertical resolution` keeps the source resolution when set to `0`, and otherwise scales the video down to at most that height while preserving aspect ratio (for example `720` → 720p, `480` → 480p). Output is H.264 (`yuv420p`) + AAC in an `.mp4` container with faststart for browser compatibility.
+
+### Language selection (i18n)
+
+The dashboard ships with Korean (`ko`), English (`en`), Spanish (`es`), and Japanese (`ja`) translations.
+
+- The initial language comes from `?lang=xx`, a saved preference in `localStorage`, or the browser language list.
+- Regional variants use their base language (`es-MX` → Spanish, `ja-JP` → Japanese).
+- Any unsupported language is routed to English (`en`).
+- A language selector is available on the login screen, in the top bar, and in Settings. Changing it updates the UI without a full page reload.
+- The UI translation configuration lives in `static/i18n.js`. Optional overrides can be supplied before it loads:
+
+```html
+<script>
+  window.MEDIA_SERVER_I18N_CONFIG = {
+    defaultLanguage: 'en',
+    fallbackLanguage: 'en',
+    supportedLanguages: ['ko', 'en', 'es', 'ja'],
+    storageKey: 'media_server_lang',
+  };
+</script>
+<script src="/static/i18n.js"></script>
+```
+
+Server error details are localized on the client through the dashboard translation table, so unsupported languages still see English error messages.
+
+## Project layout
+
+```text
+src/
+├── main.blood       # entry point, poll loop, connection and job threads
+├── api.blood        # HTTP routing, JSON API, auth, static files, range responses
+├── http.blood       # HTTP/1.1 parsing, streaming/chunked uploads, response writer
+├── db.blood         # SQLite schema and queries
+├── transcode.blood  # ffprobe/ffmpeg job queue and progress tracking
+├── comics.blood     # ZIP/CBZ page index and bounded archive cache
+├── util.blood       # path/encoding/range/natural-sort helpers
+└── util_tests.blood # Blood unit tests for helpers
+static/
+├── index.html       # dashboard shell
+├── app.js           # frontend state, uploads, reader, settings
+├── i18n.js          # ko/en/es/ja translations and fallback routing
+└── style.css        # dark dashboard theme
+package.blood        # Blood package manifest (dependencies and capabilities)
+package.lock         # pinned dependency revisions
+run.sh               # build-if-needed launcher
+```
+
+## Data storage
+
+```text
+data/
+├── media.db                 # SQLite (media/tags/presets/transcode jobs/settings/sessions)
+├── uploads/<media_id>/original.<ext>
+└── transcodes/<media_id>/<transcode_id>.mp4
+```
+
+## API summary
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Health check (`{"ok": true}`) |
+| `GET` | `/api/auth/status` | Whether a password is required and whether the request is authenticated |
+| `POST` | `/api/login` · `/api/logout` | Login / logout (when a password is configured) |
+| `POST` | `/api/media/upload` | Streaming upload of the raw request body (`X-File-Name: encodeURIComponent(filename)`, no size limit; chunked bodies supported) |
+| `GET` | `/api/media?kind=&tag_id=&q=&limit=&offset=` | List/filter/search media |
+| `GET/PATCH/DELETE` | `/api/media/{id}` | Detail / rename / delete |
+| `GET/HEAD` | `/api/media/{id}/stream/{original\|transcode_id}` | Range-capable streaming |
+| `GET/HEAD` | `/api/media/{id}/download?variant=original\|transcode_id` | Download |
+| `GET` | `/api/comics/{id}` | Comic page list |
+| `GET` | `/api/comics/{id}/pages/{index}` | Page image read directly from the ZIP |
+| `POST` | `/api/media/{id}/transcode` | `{preset_id}` create an encoding job |
+| `GET` | `/api/transcodes?status=&media_id=` | List encoding jobs |
+| `GET` | `/api/transcodes/{id}` | Job detail |
+| `POST` | `/api/transcodes/{id}/cancel` · `/retry` | Cancel / retry |
+| `DELETE` | `/api/transcodes/{id}` | Delete result and job |
+| `GET/POST` | `/api/tags` | List / create tags |
+| `DELETE` | `/api/tags/{id}` | Delete a tag |
+| `PUT/POST` | `/api/media/{id}/tags` | Replace all tags (`{tag_ids:[...]}`) / attach a tag (`{tag_id}`) |
+| `DELETE` | `/api/media/{id}/tags/{tag_id}` | Detach a tag |
+| `GET/POST/PUT/DELETE` | `/api/presets` | Quality preset management (`/api/presets/{id}` for update/delete) |
+| `GET/PUT` | `/api/settings` | Auto-encoding, default preset, concurrency. Send `"default_preset_id": null` to clear the default preset |
+| `GET/HEAD` | `/` and `/static/{file}` | Dashboard and static assets |
+
+### curl examples
+
+```bash
+# Upload (filename is percent-encoded; 20 = space)
+curl -X POST "http://localhost:8000/api/media/upload" \
+  -H "X-File-Name: sample%20comic.zip" \
+  --data-binary @sample.zip
+
+# Upload with a Korean filename (percent-encode with jq, if installed)
+curl -X POST "http://localhost:8000/api/media/upload" \
+  -H "X-File-Name: $(jq -rn --arg v '만화.zip' '$v | @uri')" \
+  --data-binary @만화.zip
+
+# Download
+curl -OJ "http://localhost:8000/api/media/1/download"
+
+# Range streaming
+curl -H "Range: bytes=0-1023" "http://localhost:8000/api/media/2/stream/original"
+```
+
+## Testing
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood test
+blood check
+blood lint
+```
+
+`blood test` runs the Blood unit tests in `src/*_tests.blood`. The test suite covers natural sorting, HTTP Range parsing, filename sanitization with Unicode input, percent decoding/query parsing, MIME/extension classification, and cookie parsing.

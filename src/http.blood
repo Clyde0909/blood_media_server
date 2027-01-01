@@ -1,0 +1,380 @@
+/// Minimal blocking HTTP/1.1 server plumbing with unlimited streaming request bodies and
+/// range-capable file responses. One OS thread handles one connection (Connection: close).
+namespace media_server
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+pub struct FileSlice {
+    pub path: str,
+    pub start: u64,
+    pub len: u64,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub file: Option<FileSlice>,
+}
+
+pub fn response_bytes(status: u16, content_type: str, move body: Vec<u8>) -> HttpResponse {
+    HttpResponse {
+        status, content_type: content_type.clone(), headers: Vec.new(), body, file: .None,
+    }
+}
+
+pub fn response_text(status: u16, content_type: str, text: str) -> HttpResponse {
+    response_bytes(status, content_type, std.bytes.of_str(text))
+}
+
+pub fn response_json(status: u16, json: str) -> HttpResponse {
+    response_text(status, "application/json; charset=utf-8", json)
+}
+
+pub fn response_empty(status: u16) -> HttpResponse {
+    response_bytes(status, "", Vec.new())
+}
+
+pub fn response_file(status: u16, path: str, content_type: str, start: u64, len: u64) -> HttpResponse {
+    HttpResponse {
+        status, content_type: content_type.clone(), headers: Vec.new(), body: Vec.new(),
+        file: .Some(FileSlice { path: path.clone(), start, len }),
+    }
+}
+
+pub fn with_header(move resp: HttpResponse, name: str, value: str) -> HttpResponse {
+    resp.headers.push(Header { name: name.clone(), value: value.clone() })
+    resp
+}
+
+pub fn header(req: HttpRequest, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return .Some(req.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn header_owned(req: HttpRequest, name: str) -> Option<str> {
+    header(req, name)
+}
+
+// ---------------------------------------------------------------- connection reader
+
+pub struct ConnReader {
+    pub fd: std.os.Fd,
+    pub rx: std.bytes.Bytes,
+}
+
+pub enum HeadOutcome {
+    Request(HttpRequest),
+    Bad(u16),
+    Closed,
+}
+
+const MAX_HEAD_BYTES: u64 = 131_072u64
+const READ_CHUNK: u64 = 65_536u64
+
+fn fill_more(mut reader: ConnReader) -> bool needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(reader.fd, mut reader.rx, READ_CHUNK) ?? 0
+    n > 0u64
+}
+
+pub fn read_head(mut reader: ConnReader) -> HeadOutcome needs { std.sys.Net } {
+    let header_end: u64 = 0u64
+    while true {
+        let buf = reader.rx.view_of()
+        let idx = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
+        if idx < buf.len() {
+            header_end = idx
+            break
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return HeadOutcome.Bad(431u16)
+        }
+        if !fill_more(mut reader) {
+            return HeadOutcome.Closed
+        }
+    }
+    let raw = reader.rx.view_range(0u64, header_end + 4u64)
+    let head_text = std.text.from_utf8_lossy(raw)
+    reader.rx.consume(header_end + 4u64)
+
+    let lines = head_text.split("\r\n")
+    if lines.len() == 0 {
+        return HeadOutcome.Bad(400u16)
+    }
+    let req_line = lines[0]
+    let parts = req_line.split(" ")
+    if parts.len() < 3u64 {
+        return HeadOutcome.Bad(400u16)
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let path_raw = try { std.text.split_once(target, "?")?.before.clone() } catch { std.NotFound { .. } => target.clone() }
+    let query_raw = try { std.text.split_once(target, "?")?.after.clone() } catch { std.NotFound { .. } => "" }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 { continue }
+        let pair = try { std.text.split_once(line, ":")? } catch { std.NotFound { .. } => return HeadOutcome.Bad(400u16) }
+        let name = pair.before.trim().clone()
+        let value = pair.after.trim().clone()
+        if name.len() == 0 { return HeadOutcome.Bad(400u16) }
+        headers.push(Header { name, value })
+    }
+    HeadOutcome.Request(HttpRequest {
+        method, path: path_raw, query: query_raw, headers, body: Vec.new(),
+    })
+}
+
+pub fn send_continue(fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.send(fd, b"HTTP/1.1 100 Continue\r\n\r\n") ?? ()
+}
+
+pub fn expects_continue(req: HttpRequest) -> bool {
+    if header(req, "expect") is .Some(v) {
+        return std.text.ascii_lower_str(v).contains("100-continue")
+    }
+    false
+}
+
+pub fn is_chunked(req: HttpRequest) -> bool {
+    if header(req, "transfer-encoding") is .Some(v) {
+        return std.text.ascii_lower_str(v).contains("chunked")
+    }
+    false
+}
+
+pub fn content_length(req: HttpRequest) -> Result<Option<u64>, u16> {
+    if header(req, "content-length") is .Some(v) {
+        let text = v.trim().clone()
+        if text.len() == 0 { return .Err(400u16) }
+        let n = parse_u64_opt(text) ?? return Result.Err(400u16)
+        return .Ok(.Some(n))
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------- body reading
+
+pub enum BodyOutcome {
+    Ok(Vec<u8>),
+    TooLarge,
+    Bad,
+    Closed,
+}
+
+fn ensure_rx_at_least(mut reader: ConnReader, need: u64) -> bool needs { std.sys.Net } {
+    while reader.rx.len() < need {
+        if !fill_more(mut reader) { return false }
+    }
+    true
+}
+
+/// Reads one CRLF-terminated line from the buffered reader. Returns None on EOF/oversize.
+fn read_line(mut reader: ConnReader) -> Option<str> needs { std.sys.Net } {
+    let limit: u64 = 16_384u64
+    loop {
+        let buf = reader.rx.view_of()
+        let idx = std.bytes.find(buf, 0u64, buf.len(), b"\r\n")
+        if idx < buf.len() {
+            let line = std.text.from_utf8_lossy(buf[0..idx]).clone()
+            reader.rx.consume(idx + 2u64)
+            return .Some(line)
+        }
+        if buf.len() > limit { return .None }
+        if !fill_more(mut reader) { return .None }
+    }
+}
+
+fn parse_chunk_size(line: str) -> Option<u64> {
+    let spec = try { std.text.split_once(line, ";")?.before } catch { std.NotFound { .. } => line }
+    let trimmed = spec.trim()
+    if trimmed.len() == 0 || trimmed.len() > 16u64 { return .None }
+    let value: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        value = value * 16u64 + d
+    }
+    .Some(value)
+}
+
+fn consume_exact(mut reader: ConnReader, mut out: Vec<u8>, size: u64) -> bool needs { std.sys.Net } {
+    let remaining: u64 = size
+    while remaining > 0u64 {
+        if reader.rx.len() == 0u64 {
+            if !fill_more(mut reader) { return false }
+            continue
+        }
+        let take = std.num.min(remaining, reader.rx.len())
+        out.push_bytes(reader.rx.view_range(0u64, take))
+        reader.rx.consume(take)
+        remaining -= take
+    }
+    true
+}
+
+/// Reads a small (JSON) body, enforcing `max_bytes`.
+pub fn read_small_body(mut reader: ConnReader, req: HttpRequest, max_bytes: u64) -> BodyOutcome needs { std.sys.Net } {
+    if is_chunked(req) {
+        let out: Vec<u8> = []
+        loop {
+            let line = match read_line(mut reader) {
+                .Some(l) => l,
+                .None => return BodyOutcome.Closed,
+            }
+            let size = parse_chunk_size(line) ?? return BodyOutcome.Bad
+            if size == 0u64 {
+                // trailers until empty line
+                loop {
+                    let tr = match read_line(mut reader) { .Some(l) => l, .None => return BodyOutcome.Closed }
+                    if tr.len() == 0 { break }
+                }
+                return BodyOutcome.Ok(out)
+            }
+            if out.len() + size > max_bytes { return BodyOutcome.TooLarge }
+            if !consume_exact(mut reader, mut out, size) { return BodyOutcome.Closed }
+            // trailing CRLF after chunk data
+            if !ensure_rx_at_least(mut reader, 2u64) { return BodyOutcome.Closed }
+            reader.rx.consume(2u64)
+        }
+    }
+    let cl_opt = match content_length(req) {
+        .Ok(v) => v,
+        .Err(_) => return BodyOutcome.Bad,
+    }
+    let cl = cl_opt ?? 0u64
+    if cl > max_bytes { return BodyOutcome.TooLarge }
+    let out: Vec<u8> = []
+    if !consume_exact(mut reader, mut out, cl) { return BodyOutcome.Closed }
+    BodyOutcome.Ok(out)
+}
+
+pub enum UploadOutcome {
+    Ok(u64),
+    Bad,
+    Closed,
+}
+
+/// Streams the request body directly to `path` (no size limit). The file is truncated/created.
+pub fn stream_upload(mut reader: ConnReader, req: HttpRequest, path: str)
+    -> UploadOutcome needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let total: u64 = 0u64
+    if is_chunked(req) {
+        loop {
+            let line = match read_line(mut reader) {
+                .Some(l) => l,
+                .None => return UploadOutcome.Closed,
+            }
+            let size = parse_chunk_size(line) ?? return UploadOutcome.Bad
+            if size == 0u64 {
+                loop {
+                    let tr = match read_line(mut reader) { .Some(l) => l, .None => return UploadOutcome.Closed }
+                    if tr.len() == 0 { break }
+                }
+                return UploadOutcome.Ok(total)
+            }
+            let remaining: u64 = size
+            while remaining > 0u64 {
+                if reader.rx.len() == 0u64 {
+                    if !fill_more(mut reader) { return UploadOutcome.Closed }
+                    continue
+                }
+                let take = std.num.min(remaining, reader.rx.len())
+                std.sys.Fs.write_all(fd, reader.rx.view_range(0u64, take))?
+                reader.rx.consume(take)
+                remaining -= take
+                total += take
+            }
+            if !ensure_rx_at_least(mut reader, 2u64) { return UploadOutcome.Closed }
+            reader.rx.consume(2u64)
+        }
+    }
+    let cl_opt = match content_length(req) {
+        .Ok(v) => v,
+        .Err(_) => return UploadOutcome.Bad,
+    }
+    let remaining: u64 = cl_opt ?? 0u64
+    while remaining > 0u64 {
+        if reader.rx.len() == 0u64 {
+            if !fill_more(mut reader) { return UploadOutcome.Closed }
+            continue
+        }
+        let take = std.num.min(remaining, reader.rx.len())
+        std.sys.Fs.write_all(fd, reader.rx.view_range(0u64, take))?
+        reader.rx.consume(take)
+        remaining -= take
+        total += take
+    }
+    UploadOutcome.Ok(total)
+}
+
+// ---------------------------------------------------------------- response writing
+
+pub fn send_response(fd: std.os.Fd, req: HttpRequest, resp: HttpResponse)
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError }
+{
+    let is_head = req.method == "HEAD"
+    let body_len: u64 = if resp.file is .Some(f) { f.len } else { resp.body.len() }
+    let head = std.bytes.Bytes.with_capacity(512u64)
+    head.push_str("HTTP/1.1 ${resp.status} ${status_reason(resp.status)}\r\n")
+    if resp.content_type.len() > 0u64 {
+        head.push_str("Content-Type: ${resp.content_type}\r\n")
+    }
+    head.push_str("Content-Length: $body_len\r\n")
+    head.push_str("Connection: close\r\n")
+    for i in 0..resp.headers.len() {
+        head.push_str("${resp.headers[i].name}: ${resp.headers[i].value}\r\n")
+    }
+    head.push_str("\r\n")
+
+    if resp.file is .Some(f) {
+        let file_fd = std.sys.Fs.open(f.path, .Read)?
+        defer { std.sys.Fs.close(move file_fd) ?? () }
+        std.sys.Net.send(fd, head.view_of())?
+        if is_head || resp.status == 204u16 || resp.status == 304u16 { return }
+        let scratch = std.bytes.Bytes.with_capacity(262_144u64)
+        let offset: u64 = 0u64
+        while offset < f.len {
+            let want = std.num.min(262_144u64, f.len - offset)
+            let got = std.sys.Fs.read_at(file_fd, f.start + offset, want, mut scratch)?
+            if got == 0u64 { break }
+            std.sys.Net.send(fd, scratch.view_of())?
+            scratch.clear()
+            offset += got
+        }
+        return
+    }
+
+    std.sys.Net.send(fd, head.view_of())?
+    if is_head || resp.status == 204u16 || resp.status == 304u16 { return }
+    if resp.body.len() > 0u64 {
+        std.sys.Net.send(fd, resp.body.view_of())?
+    }
+}
