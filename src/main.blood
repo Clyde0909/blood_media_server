@@ -74,6 +74,7 @@ pub fn main() needs { std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError, 
 
         provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
             init_db()?
+            init_storage_setting(data_dir.clone())?
 
             let cache = std.sync.Shared.new_mutex<ComicCache>(new_comic_cache())
             defer std.sync.Shared.release_mutex(move cache)

@@ -352,6 +352,7 @@ pub fn status_reason(code: u16) -> str {
         431u16 => "Request Header Fields Too Large",
         500u16 => "Internal Server Error",
         501u16 => "Not Implemented",
+        507u16 => "Insufficient Storage",
         _ => "OK",
     }
 }

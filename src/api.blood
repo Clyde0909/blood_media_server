@@ -59,12 +59,32 @@ pub struct PresetsOut {
 }
 
 @derive(std.Json)
+pub struct StorageOut {
+    pub max_storage_bytes: i64,
+    pub storage_limit_bytes: i64,
+    pub storage_used_bytes: i64,
+    pub storage_remaining_bytes: i64,
+    pub fs_total_bytes: i64,
+    pub fs_used_bytes: i64,
+    pub fs_available_bytes: i64,
+    pub fs_mount: str,
+}
+
+@derive(std.Json)
 pub struct SettingsOut {
     pub auto_transcode: bool,
     pub default_preset_id: Option<i64>,
     pub transcode_concurrency: i64,
     pub auth_enabled: bool,
     pub auth_timeout_minutes: i64,
+    pub max_storage_bytes: i64,
+    pub storage_limit_bytes: i64,
+    pub storage_used_bytes: i64,
+    pub storage_remaining_bytes: i64,
+    pub fs_total_bytes: i64,
+    pub fs_used_bytes: i64,
+    pub fs_available_bytes: i64,
+    pub fs_mount: str,
     pub presets: Vec<PresetOut>,
 }
 
@@ -220,6 +240,7 @@ struct SettingsBody {
     default_preset_id: Option<i64>,
     transcode_concurrency: Option<i64>,
     auth_timeout_minutes: Option<i64>,
+    max_storage_bytes: Option<i64>,
 }
 
 // ---------------------------------------------------------------- response helpers
@@ -347,7 +368,39 @@ fn media_detail(id: i64, data_dir: str, cache: std.sync.Shared<std.sync.Mutex<Co
     .Some(out)
 }
 
-fn settings_out(password: str) -> SettingsOut needs { sql.Db } fails { sql.Error } {
+fn storage_out(data_dir: str) -> StorageOut needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    match storage_snapshot(data_dir)? {
+        .Some(snap) => StorageOut {
+            max_storage_bytes: snap.configured_max_bytes.to_i64(),
+            storage_limit_bytes: snap.effective_max_bytes.to_i64(),
+            storage_used_bytes: snap.usage_bytes.to_i64(),
+            storage_remaining_bytes: snap.remaining_bytes.to_i64(),
+            fs_total_bytes: snap.fs_total_bytes.to_i64(),
+            fs_used_bytes: snap.fs_used_bytes.to_i64(),
+            fs_available_bytes: snap.fs_available_bytes.to_i64(),
+            fs_mount: snap.fs_mount.clone(),
+        },
+        .None => {
+            let raw = get_setting("max_storage_bytes")? ?? ""
+            let configured = parse_i64_or(raw, 0i64)
+            let cfg = if configured > 0i64 { configured } else { 0i64 }
+            StorageOut {
+                max_storage_bytes: cfg,
+                storage_limit_bytes: cfg,
+                storage_used_bytes: 0i64,
+                storage_remaining_bytes: 0i64,
+                fs_total_bytes: 0i64,
+                fs_used_bytes: 0i64,
+                fs_available_bytes: 0i64,
+                fs_mount: "".clone(),
+            }
+        },
+    }
+}
+
+fn settings_out(password: str, data_dir: str) -> SettingsOut
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error }
+{
     let s = get_settings()?
     let raw = list_presets()?
     let presets: Vec<PresetOut> = []
@@ -355,12 +408,21 @@ fn settings_out(password: str) -> SettingsOut needs { sql.Db } fails { sql.Error
         presets.push(to_preset_out(raw[i].clone()))
     }
     let auth_enabled = effective_auth_required(password)?
+    let storage = storage_out(data_dir)?
     SettingsOut {
         auto_transcode: s.auto_transcode,
         default_preset_id: s.default_preset_id,
         transcode_concurrency: s.transcode_concurrency,
         auth_enabled,
         auth_timeout_minutes: s.auth_timeout_minutes,
+        max_storage_bytes: storage.max_storage_bytes,
+        storage_limit_bytes: storage.storage_limit_bytes,
+        storage_used_bytes: storage.storage_used_bytes,
+        storage_remaining_bytes: storage.storage_remaining_bytes,
+        fs_total_bytes: storage.fs_total_bytes,
+        fs_used_bytes: storage.fs_used_bytes,
+        fs_available_bytes: storage.fs_available_bytes,
+        fs_mount: storage.fs_mount.clone(),
         presets,
     }
 }
@@ -425,7 +487,7 @@ fn serve_static(req: HttpRequest, rel: str) -> HttpResponse needs { std.sys.Fs }
     let data = try { std.sys.Fs.read(file_path)? } catch { _ => return error_response(404u16, "파일을 찾을 수 없습니다") }
     let mime = mime_for(rel)
     let resp = response_bytes(200u16, mime, data)
-    let resp = if rel == "index.html" {
+    let resp = if rel == "index.html" || rel == "sw.js" {
         with_header(move resp, "Cache-Control", "no-cache")
     } else {
         with_header(move resp, "Cache-Control", "public, max-age=300")
@@ -597,6 +659,17 @@ fn handle_upload(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
         },
     }
 
+    let remaining_budget = storage_remaining_bytes(data_dir)?
+    if remaining_budget is .Some(rem) {
+        if rem == 0u64 {
+            return error_response(507u16, "서버 저장 공간 한도를 초과했습니다")
+        }
+        match content_length(req) {
+            .Ok(.Some(cl)) => if cl > rem { return error_response(507u16, "서버 저장 공간 한도를 초과했습니다") },
+            _ => (),
+        }
+    }
+
     let media_id = create_media(display, filename, mut_kind, ext, mime, folder_id)?
     let upload_dir = path_join(data_dir, "uploads/${media_id}")
     let _ = try { std.sys.Fs.make_dir_all(upload_dir)? } catch { _ => () }
@@ -605,12 +678,16 @@ fn handle_upload(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     let rel_path = "uploads/${media_id}/$filename_part"
 
     if expects_continue(req) { send_continue(fd) }
-    let outcome = try { stream_upload(mut reader, req, path.clone())? } catch { _ => {
+    let outcome = try { stream_upload(mut reader, req, path.clone(), remaining_budget)? } catch { _ => {
         upload_cleanup(data_dir, media_id)
         return error_response(500u16, "업로드에 실패했습니다")
     } }
     let total: u64 = match outcome {
         .Ok(n) => n,
+        .TooLarge => {
+            upload_cleanup(data_dir, media_id)
+            return error_response(507u16, "서버 저장 공간 한도를 초과했습니다")
+        },
         .Bad => {
             upload_cleanup(data_dir, media_id)
             return error_response(400u16, "잘못된 요청 본문입니다")
@@ -1144,7 +1221,9 @@ fn handle_delete_preset(preset_id: i64) -> HttpResponse needs { sql.Db } fails {
     ok_response()
 }
 
-fn handle_update_settings(body: Vec<u8>, password: str) -> HttpResponse needs { sql.Db } fails { sql.Error } {
+fn handle_update_settings(body: Vec<u8>, password: str, data_dir: str) -> HttpResponse
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error }
+{
     let raw = request_body_text(body.clone())
     let parsed: SettingsBody = match decode_body<SettingsBody>(body) {
         .Some(v) => v,
@@ -1159,6 +1238,11 @@ fn handle_update_settings(body: Vec<u8>, password: str) -> HttpResponse needs { 
             return error_response(400u16, "접속 유지 시간은 1~10080분(7일) 사이여야 합니다")
         }
     }
+    if parsed.max_storage_bytes is .Some(limit) {
+        if limit < 0i64 || limit > 9_000_000_000_000_000i64 {
+            return error_response(400u16, "저장 공간 한도는 0 이상이어야 합니다")
+        }
+    }
     if !clear_default && parsed.default_preset_id is .Some(pid) {
         if get_preset(pid)?.is_none() { return error_response(404u16, "존재하지 않는 프리셋입니다") }
     }
@@ -1171,12 +1255,21 @@ fn handle_update_settings(body: Vec<u8>, password: str) -> HttpResponse needs { 
     if parsed.auth_timeout_minutes is .Some(minutes) {
         set_setting("auth_timeout_minutes", "${minutes}")?
     }
+    if parsed.max_storage_bytes is .Some(limit) {
+        set_setting("max_storage_bytes", "${limit}")?
+    }
     if clear_default {
         set_setting("default_preset_id", "")?
     } else if parsed.default_preset_id is .Some(pid) {
         set_setting("default_preset_id", "${pid}")?
     }
-    json_response(200u16, settings_out(password)?)
+    json_response(200u16, settings_out(password, data_dir)?)
+}
+
+fn handle_storage_info(data_dir: str) -> HttpResponse
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error }
+{
+    json_response(200u16, storage_out(data_dir)?)
 }
 
 // ---------------------------------------------------------------- auth handlers
@@ -1276,6 +1369,12 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     if req.path == "/" {
         if req.method == "GET" || req.method == "HEAD" {
             return serve_static(req, "index.html")?
+        }
+        return error_response(405u16, "Method Not Allowed")
+    }
+    if req.path == "/sw.js" {
+        if req.method == "GET" || req.method == "HEAD" {
+            return serve_static(req, "sw.js")?
         }
         return error_response(405u16, "Method Not Allowed")
     }
@@ -1507,12 +1606,18 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
         return error_response(404u16, "Not Found")
     }
 
+    // /api/storage
+    if segs.len() == 2u64 && segs[1] == "storage" {
+        if req.method == "GET" { return handle_storage_info(data_dir)? }
+        return error_response(404u16, "Not Found")
+    }
+
     // /api/settings
     if segs.len() == 2u64 && segs[1] == "settings" {
-        if req.method == "GET" { return json_response(200u16, settings_out(password)?) }
+        if req.method == "GET" { return json_response(200u16, settings_out(password, data_dir)?) }
         if req.method == "PUT" {
             let body = req.body.clone()
-            return handle_update_settings(body, password)?
+            return handle_update_settings(body, password, data_dir)?
         }
         return error_response(404u16, "Not Found")
     }

@@ -1,0 +1,122 @@
+/// Server storage usage and filesystem capacity helpers.
+namespace media_server
+
+pub struct FsInfo {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub mount: str,
+}
+
+pub struct StorageSnapshot {
+    pub configured_max_bytes: u64,
+    pub effective_max_bytes: u64,
+    pub usage_bytes: u64,
+    pub remaining_bytes: u64,
+    pub fs_total_bytes: u64,
+    pub fs_used_bytes: u64,
+    pub fs_available_bytes: u64,
+    pub fs_mount: str,
+}
+
+pub fn dir_usage_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    let entries = try { std.sys.Fs.list(path.clone())? } catch { _ => return 0u64 }
+    for i in 0..entries.len() {
+        let child = path_join(path.clone(), entries[i].name.clone())
+        match entries[i].kind {
+            .File => {
+                let size = try { let st = std.sys.Fs.stat(child.clone())?; st.len } catch { _ => 0u64 }
+                total += size
+            },
+            .Dir => { total += dir_usage_bytes(child) },
+            _ => (),
+        }
+    }
+    total
+}
+
+fn parse_df_info(text: str) -> Option<FsInfo> {
+    let lines = text.lines()
+    if lines.len() < 2u64 { return .None }
+    let fields: Vec<str> = []
+    for part in lines[1u64].split(" ") {
+        let token = part.trim()
+        if token.len() > 0u64 {
+            fields.push(token.clone())
+        }
+    }
+    if fields.len() < 4u64 { return .None }
+    let total_kb = parse_u64_opt(fields[1]) ?? return .None
+    let used_kb = parse_u64_opt(fields[2]) ?? 0u64
+    let avail_kb = parse_u64_opt(fields[3]) ?? 0u64
+    let mount = if fields.len() >= 6u64 { fields[5].clone() } else { "".clone() }
+    .Some(FsInfo {
+        total_bytes: total_kb * 1024u64,
+        used_bytes: used_kb * 1024u64,
+        available_bytes: avail_kb * 1024u64,
+        mount,
+    })
+}
+
+pub fn system_fs_info(path: str) -> Option<FsInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-Pk".clone())
+    std.sys.arg(mut cmd, path.clone())
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    match out.status {
+        .Code { code } => if code != 0u8 { return .None },
+        _ => return .None,
+    }
+    parse_df_info(out.stdout.clone())
+}
+
+pub fn storage_snapshot(data_dir: str) -> Option<StorageSnapshot>
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error }
+{
+    let usage = dir_usage_bytes(data_dir)
+    let fs = match system_fs_info(data_dir) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw = get_setting("max_storage_bytes")? ?? ""
+    let configured_i = parse_i64_or(raw, 0i64)
+    let configured = if configured_i > 0i64 { configured_i.to_u64() } else { 0u64 }
+    let effective = if configured > 0u64 { configured } else { fs.total_bytes }
+    let quota_remaining = if usage >= effective { 0u64 } else { effective - usage }
+    let remaining = std.num.min(quota_remaining, fs.available_bytes)
+    .Some(StorageSnapshot {
+        configured_max_bytes: configured,
+        effective_max_bytes: effective,
+        usage_bytes: usage,
+        remaining_bytes: remaining,
+        fs_total_bytes: fs.total_bytes,
+        fs_used_bytes: fs.used_bytes,
+        fs_available_bytes: fs.available_bytes,
+        fs_mount: fs.mount,
+    })
+}
+
+pub fn storage_remaining_bytes(data_dir: str) -> Option<u64>
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error }
+{
+    match storage_snapshot(data_dir)? {
+        .Some(snap) => .Some(snap.remaining_bytes),
+        .None => .None,
+    }
+}
+
+/// Sets the initial server max size from the system filesystem total capacity.
+pub fn init_storage_setting(data_dir: str) -> ()
+    needs { sql.Db, std.sys.Process } fails { sql.Error }
+{
+    let existing = get_setting("max_storage_bytes")?
+    let needs_init = match existing {
+        .None => true,
+        .Some(v) => v.len() == 0u64,
+    }
+    if !needs_init { return }
+    if system_fs_info(data_dir) is .Some(info) {
+        set_setting("max_storage_bytes", "${info.total_bytes}")?
+    }
+}

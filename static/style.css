@@ -915,3 +915,18 @@ main {
 @media (max-width: 860px) {
   .sort-controls { margin-left: 0; }
 }
+
+/* ---------- disk storage ---------- */
+.storage-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+.storage-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.storage-row strong { font-weight: 600; }
+.storage-row.muted { color: var(--muted); gap: 12px; }
+.storage-progress { height: 6px; }

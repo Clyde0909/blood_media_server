@@ -4,7 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-i18n="app.title">Media Server</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%236366f1'/><path d='M24 18v28l22-14z' fill='white'/></svg>">
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="manifest" href="/static/manifest.json">
+  <meta name="theme-color" content="#6366f1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Media Server">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -32,6 +38,7 @@
         <input id="search" class="search" type="search" placeholder="Search by name…" data-i18n-placeholder="nav.searchPlaceholder" autocomplete="off">
         <select id="lang-select" class="lang-select" data-lang-select data-i18n-aria-label="settings.language" aria-label="Language"></select>
         <button id="upload-btn" class="btn primary" data-i18n="nav.upload">+ Upload</button>
+        <button id="install-btn" class="btn ghost hidden" data-i18n="pwa.install">Install app</button>
         <button id="logout-btn" class="btn ghost hidden" data-i18n="auth.logout">Log out</button>
       </div>
     </header>

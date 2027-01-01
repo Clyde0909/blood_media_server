@@ -137,7 +137,7 @@ fn is_cancelled(tid: i64) -> bool needs { sql.Db } {
     }
 }
 
-fn drive_ffmpeg(job: TranscodeJoinedRow, src_path: str, tmp_path: str, log_path: str, prog_path: str)
+fn drive_ffmpeg(job: TranscodeJoinedRow, src_path: str, tmp_path: str, log_path: str, prog_path: str, limit_bytes: Option<u64>)
     -> FfmpegOutcome needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     let cmd = build_ffmpeg_cmd(job, src_path, tmp_path, prog_path)
@@ -166,6 +166,15 @@ fn drive_ffmpeg(job: TranscodeJoinedRow, src_path: str, tmp_path: str, log_path:
                 if read_progress_us(prog_path) is .Some(us) {
                     let progress = us.to_f64() / 1_000_000.0 / duration
                     let _ = try { update_transcode_progress(job.id, progress)? } catch { _ => () }
+                }
+            }
+            if limit_bytes is .Some(limit) {
+                let tmp_size: Option<u64> = try { let st = std.sys.Fs.stat(tmp_path.clone())?; .Some(st.len) } catch { _ => .None }
+                if tmp_size is .Some(n) {
+                    if n >= limit {
+                        std.sys.IoChild.abort(move child)
+                        return FfmpegOutcome.Failed("저장 공간 한도를 초과했습니다")
+                    }
                 }
             }
         }
@@ -206,7 +215,15 @@ pub fn run_transcode_job(move job: TranscodeJoinedRow, data_dir: str)
         mark_transcode_failed(job.id, "원본 파일을 찾을 수 없습니다")?
         return
     }
-    let outcome = drive_ffmpeg(job, src_path, tmp_path.clone(), log_path.clone(), prog_path.clone())
+    let remaining: Option<u64> = storage_remaining_bytes(data_dir.clone())?
+    if remaining is .Some(rem) {
+        if rem == 0u64 {
+            let _ = try { std.sys.Fs.remove(tmp_path.clone())? } catch { _ => () }
+            mark_transcode_failed(job.id, "저장 공간 한도를 초과했습니다")?
+            return
+        }
+    }
+    let outcome = drive_ffmpeg(job, src_path, tmp_path.clone(), log_path.clone(), prog_path.clone(), remaining)
     match outcome {
         FfmpegOutcome.Done => {
             let _ = try { std.sys.Fs.rename(tmp_path, out_path.clone())? } catch { _ => () }

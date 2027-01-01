@@ -275,12 +275,13 @@ pub fn read_small_body(mut reader: ConnReader, req: HttpRequest, max_bytes: u64)
 
 pub enum UploadOutcome {
     Ok(u64),
+    TooLarge,
     Bad,
     Closed,
 }
 
 /// Streams the request body directly to `path` (no size limit). The file is truncated/created.
-pub fn stream_upload(mut reader: ConnReader, req: HttpRequest, path: str)
+pub fn stream_upload(mut reader: ConnReader, req: HttpRequest, path: str, limit_bytes: Option<u64>)
     -> UploadOutcome needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError }
 {
     let fd = std.sys.Fs.open(path, .Truncate)?
@@ -299,6 +300,11 @@ pub fn stream_upload(mut reader: ConnReader, req: HttpRequest, path: str)
                     if tr.len() == 0 { break }
                 }
                 return UploadOutcome.Ok(total)
+            }
+            if limit_bytes is .Some(max) {
+                if total > max || size > max - total {
+                    return UploadOutcome.TooLarge
+                }
             }
             let remaining: u64 = size
             while remaining > 0u64 {
@@ -321,6 +327,11 @@ pub fn stream_upload(mut reader: ConnReader, req: HttpRequest, path: str)
         .Err(_) => return UploadOutcome.Bad,
     }
     let remaining: u64 = cl_opt ?? 0u64
+    if limit_bytes is .Some(max) {
+        if remaining > max {
+            return UploadOutcome.TooLarge
+        }
+    }
     while remaining > 0u64 {
         if reader.rx.len() == 0u64 {
             if !fill_more(mut reader) { return UploadOutcome.Closed }

@@ -12,6 +12,32 @@ const trPresetName = (name) => I18n.translatePresetName(name);
 
 const AUTH_HASH_KEY = 'media_server_access_hash';
 const AUTH_EXPIRES_KEY = 'media_server_access_expires';
+let deferredInstallPrompt = null;
+
+function bindPwa() {
+  const installBtn = $('#install-btn');
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (installBtn) installBtn.classList.remove('hidden');
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    if (installBtn) installBtn.classList.add('hidden');
+  });
+  if (installBtn) {
+    installBtn.addEventListener('click', async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      try { await deferredInstallPrompt.userChoice; } catch (_) { /* ignore */ }
+      deferredInstallPrompt = null;
+      installBtn.classList.add('hidden');
+    });
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => { /* ignore */ });
+  }
+}
 
 function getStoredAuth() {
   try {
@@ -2187,6 +2213,13 @@ function renderSettings() {
       <button class="btn small danger" data-tag-del="${tag.id}">${esc(t('common.delete'))}</button>
     </div>`).join('');
 
+  const maxConfigured = s.max_storage_bytes || 0;
+  const limitBytes = s.storage_limit_bytes || (maxConfigured > 0 ? maxConfigured : (s.fs_total_bytes || 0));
+  const usedBytes = s.storage_used_bytes || 0;
+  const remainingBytes = s.storage_remaining_bytes || 0;
+  const usagePct = limitBytes > 0 ? Math.min(100, Math.max(0, (usedBytes / limitBytes) * 100)) : 0;
+  const maxGb = maxConfigured > 0 ? Math.round((maxConfigured / (1024 * 1024 * 1024)) * 100) / 100 : 0;
+
   root.innerHTML = `<div class="settings-grid">
     <div class="settings-card">
       <h2>${esc(t('settings.encodingDefaults'))}</h2>
@@ -2245,6 +2278,40 @@ function renderSettings() {
     </div>
 
     <div class="settings-card">
+      <h2>${esc(t('settings.storageTitle'))}</h2>
+      <div class="storage-summary">
+        <div class="storage-row">
+          <span>${esc(t('settings.storageServerUsage'))}</span>
+          <strong>${esc(formatBytes(usedBytes))}${limitBytes > 0 ? ` / ${esc(formatBytes(limitBytes))}` : ''}</strong>
+        </div>
+        <div class="progress storage-progress"><div style="width:${usagePct.toFixed(1)}%"></div></div>
+        <div class="storage-row muted">
+          <span>${esc(t('settings.storageRemaining'))}: ${esc(formatBytes(remainingBytes))}</span>
+          <span>${usagePct.toFixed(1)}%</span>
+        </div>
+      </div>
+      <div class="storage-summary" style="margin-top:10px;">
+        <div class="storage-row">
+          <span>${esc(t('settings.storageSystem'))}</span>
+          <strong>${esc(s.fs_mount || '/')}</strong>
+        </div>
+        <div class="storage-row muted">
+          <span>${esc(t('settings.storageTotal'))}: ${esc(formatBytes(s.fs_total_bytes || 0))}</span>
+          <span>${esc(t('settings.storageUsed'))}: ${esc(formatBytes(s.fs_used_bytes || 0))}</span>
+          <span>${esc(t('settings.storageAvailable'))}: ${esc(formatBytes(s.fs_available_bytes || 0))}</span>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;">
+        <label class="field">${esc(t('settings.storageMax'))}
+          <input id="storage-max-gb" type="number" min="0" step="0.1" value="${maxGb}">
+        </label>
+        <button class="btn primary small" type="button" id="storage-save">${esc(t('common.save'))}</button>
+        <button class="btn small" type="button" id="storage-refresh">${esc(t('settings.storageRefresh'))}</button>
+      </div>
+      <p class="info-note" style="margin-top:10px;">${esc(t('settings.storageMaxNote'))}</p>
+    </div>
+
+    <div class="settings-card">
       <h2>${esc(t('settings.authTitle'))}</h2>
       <p class="info-note" style="margin-bottom:12px;">
         <span class="status-badge ${s.auth_enabled ? 'status-done' : 'status-cancelled'}">${esc(s.auth_enabled ? t('settings.authEnabled') : t('settings.authDisabled'))}</span>
@@ -2281,6 +2348,47 @@ function renderSettings() {
   </div>`;
 
   populateLanguageSelects();
+
+  // 저장공간 설정
+  $('#storage-save').addEventListener('click', async () => {
+    const input = $('#storage-max-gb');
+    const gb = Number(input.value);
+    if (!Number.isFinite(gb) || gb < 0) {
+      toast(t('error.storageLimitInvalid'));
+      if (input) input.focus();
+      return;
+    }
+    const bytes = gb === 0 ? 0 : Math.round(gb * 1024 * 1024 * 1024);
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      toast(t('error.storageLimitInvalid'));
+      return;
+    }
+    const btn = $('#storage-save');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/settings', { method: 'PUT', body: { max_storage_bytes: bytes } });
+      state.settings = res;
+      toast(t('settings.storageSaved'), 'success');
+      renderSettings();
+    } catch (err) {
+      if (!err.isAuth) toast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('#storage-refresh').addEventListener('click', async () => {
+    const btn = $('#storage-refresh');
+    if (btn) btn.disabled = true;
+    try {
+      const storage = await api('/api/storage');
+      state.settings = Object.assign({}, state.settings, storage);
+      renderSettings();
+    } catch (err) {
+      if (!err.isAuth) toast(err.message);
+      if (btn) btn.disabled = false;
+    }
+  });
 
   // 비밀번호 / 접속 유지 시간 설정
   $('#auth-password-form').addEventListener('submit', async (e) => {
@@ -2867,6 +2975,7 @@ document.addEventListener('DOMContentLoaded', () => {
   loadSortPrefs();
   updateSortUi();
   populateLanguageSelects();
+  bindPwa();
   bindLogin();
   bindGlobalEvents();
   checkAuthAndStart();
