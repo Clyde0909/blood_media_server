@@ -94,6 +94,22 @@ pub struct TranscodesOut {
 }
 
 @derive(std.Json)
+pub struct FolderOut {
+    pub id: i64,
+    pub name: str,
+    pub parent_id: Option<i64>,
+    pub media_count: i64,
+    pub folder_count: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(std.Json)
+pub struct FoldersOut {
+    pub items: Vec<FolderOut>,
+}
+
+@derive(std.Json)
 pub struct MediaOut {
     pub id: i64,
     pub name: str,
@@ -102,6 +118,7 @@ pub struct MediaOut {
     pub ext: str,
     pub mime: str,
     pub size: i64,
+    pub folder_id: Option<i64>,
     pub duration: Option<f64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
@@ -143,6 +160,22 @@ struct LoginBody {
 @derive(std.Json)
 struct RenameBody {
     name: str,
+}
+
+@derive(std.Json)
+struct FolderCreateBody {
+    name: str,
+    parent_id: Option<i64>,
+}
+
+@derive(std.Json)
+struct FolderMoveBody {
+    parent_id: Option<i64>,
+}
+
+@derive(std.Json)
+struct MediaMoveBody {
+    folder_id: Option<i64>,
 }
 
 @derive(std.Json)
@@ -230,6 +263,24 @@ fn to_tag_out(t: TagBrief) -> TagOut {
     TagOut { id: t.id, name: t.name.clone() }
 }
 
+fn to_folder_out(f: FolderWithCountsRow) -> FolderOut {
+    FolderOut {
+        id: f.id, name: f.name.clone(), parent_id: f.parent_id,
+        media_count: f.media_count, folder_count: f.folder_count,
+        created_at: f.created_at.clone(), updated_at: f.updated_at.clone(),
+    }
+}
+
+fn folder_out_by_id(id: i64) -> Option<FolderOut> needs { sql.Db } fails { sql.Error } {
+    let rows = list_folders()?
+    for i in 0..rows.len() {
+        if rows[i].id == id {
+            return .Some(to_folder_out(rows[i].clone()))
+        }
+    }
+    .None
+}
+
 fn to_transcode_out(t: TranscodeJoinedRow) -> TranscodeOut {
     TranscodeOut {
         id: t.id, media_id: t.media_id, preset_id: t.preset_id,
@@ -252,6 +303,7 @@ fn media_out_base(move row: MediaRow) -> MediaOut needs { sql.Db } fails { sql.E
     MediaOut {
         id: row.id, name: row.name, original_name: row.original_name,
         kind: row.kind, ext: row.ext, mime: row.mime, size: row.size,
+        folder_id: row.folder_id,
         duration: row.duration, width: row.width, height: row.height,
         created_at: row.created_at, updated_at: row.updated_at,
         tags, transcodes: Vec.new(), page_count: .None,
@@ -434,9 +486,18 @@ fn handle_list_media(req: HttpRequest)
     let kind: Option<str> = query_param(req.query, "kind")
     let tag_id: Option<i64> = if query_param(req.query, "tag_id") is .Some(v) { parse_i64_opt(v) } else { .None }
     let q: Option<str> = query_param(req.query, "q")
+    let folder_raw: Option<str> = query_param(req.query, "folder_id")
+    let folder_root: bool = match folder_raw {
+        .Some(v) => v.len() == 0u64 || v == "root",
+        .None => false,
+    }
+    let folder_id: Option<i64> = match folder_raw {
+        .Some(v) => if v.len() == 0u64 || v == "root" { .None } else { parse_i64_opt(v) },
+        .None => .None,
+    }
     let limit: i64 = if query_param(req.query, "limit") is .Some(v) { parse_u64_or(v, 60u64).to_i64() } else { 60i64 }
     let offset: i64 = if query_param(req.query, "offset") is .Some(v) { parse_u64_or(v, 0u64).to_i64() } else { 0i64 }
-    let page = list_media(MediaQuery { kind, tag_id, q, limit, offset })?
+    let page = list_media(MediaQuery { kind, tag_id, q, folder_id, folder_root, limit, offset })?
     let items: Vec<MediaOut> = []
     for i in 0..page.items.len() {
         items.push(media_out_base(page.items[i].clone())?)
@@ -472,7 +533,27 @@ fn handle_upload(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
     if mut_display.len() == 0u64 { mut_display = filename.clone() }
     let display = mut_display.clone()
 
-    let media_id = create_media(display, filename, mut_kind, ext, mime)?
+    let folder_raw: Option<str> = match header(req, "x-folder-id") {
+        .Some(v) => percent_decode(v, false),
+        .None => query_param(req.query, "folder_id"),
+    }
+    let folder_id: Option<i64> = match folder_raw {
+        .None => .None,
+        .Some(raw) => {
+            let value = raw.trim().clone()
+            if value.len() == 0u64 || value == "root" {
+                .None
+            } else {
+                let fid = parse_i64_opt(value) ?? return error_response(400u16, "요청 형식이 올바르지 않습니다")
+                if get_folder(fid)?.is_none() {
+                    return error_response(404u16, "폴더를 찾을 수 없습니다")
+                }
+                .Some(fid)
+            }
+        },
+    }
+
+    let media_id = create_media(display, filename, mut_kind, ext, mime, folder_id)?
     let upload_dir = path_join(data_dir, "uploads/${media_id}")
     let _ = try { std.sys.Fs.make_dir_all(upload_dir)? } catch { _ => () }
     let filename_part = if ext.len() > 0u64 { "original$ext" } else { "original" }
@@ -552,13 +633,9 @@ fn handle_rename_media(media_id: i64, body: Vec<u8>, data_dir: str, cache: std.s
     }
 }
 
-fn handle_delete_media(media_id: i64, data_dir: str)
-    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+fn delete_media_by_id(media_id: i64, data_dir: str)
+    -> () needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
 {
-    let row = match get_media_row(media_id)? {
-        .Some(r) => r,
-        .None => return error_response(404u16, "미디어를 찾을 수 없습니다"),
-    }
     let list = list_transcodes(.None, .Some(media_id))?
     for i in 0..list.len() {
         let st = list[i].status
@@ -571,8 +648,148 @@ fn handle_delete_media(media_id: i64, data_dir: str)
     let trans_dir = path_join(data_dir, "transcodes/${media_id}")
     let _ = try { std.sys.Fs.remove_tree(trans_dir)? } catch { _ => () }
     delete_media_row(media_id)?
-    let _ = row
+}
+
+fn handle_delete_media(media_id: i64, data_dir: str)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    if get_media_row(media_id)?.is_none() {
+        return error_response(404u16, "미디어를 찾을 수 없습니다")
+    }
+    delete_media_by_id(media_id, data_dir)?
     ok_response()
+}
+
+// ---------------------------------------------------------------- folder handlers
+
+fn handle_list_folders() -> HttpResponse needs { sql.Db } fails { sql.Error } {
+    let rows = list_folders()?
+    let items: Vec<FolderOut> = []
+    for i in 0..rows.len() {
+        items.push(to_folder_out(rows[i].clone()))
+    }
+    json_response(200u16, FoldersOut { items })
+}
+
+fn handle_create_folder(body: Vec<u8>) -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parsed: FolderCreateBody = match decode_body<FolderCreateBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let name = parsed.name.trim().clone()
+    if name.len() == 0u64 { return error_response(400u16, "폴더 이름을 입력하세요") }
+    if name.len() > 100u64 { return error_response(400u16, "폴더 이름은 100자 이하여야 합니다") }
+    if parsed.parent_id is .Some(pid) {
+        if get_folder(pid)?.is_none() { return error_response(404u16, "폴더를 찾을 수 없습니다") }
+    }
+    if find_folder_by_parent_name(parsed.parent_id, name.clone())?.is_some() {
+        return error_response(409u16, "같은 위치에 이미 존재하는 폴더입니다")
+    }
+    let created = create_folder(name, parsed.parent_id)?
+    match folder_out_by_id(created.id)? {
+        .Some(out) => json_response(201u16, out),
+        .None => error_response(500u16, "서버 내부 오류가 발생했습니다"),
+    }
+}
+
+fn handle_rename_folder(folder_id: i64, body: Vec<u8>)
+    -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let folder = match get_folder(folder_id)? {
+        .Some(f) => f,
+        .None => return error_response(404u16, "폴더를 찾을 수 없습니다"),
+    }
+    let parsed: RenameBody = match decode_body<RenameBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let name = parsed.name.trim().clone()
+    if name.len() == 0u64 { return error_response(400u16, "폴더 이름을 입력하세요") }
+    if name.len() > 100u64 { return error_response(400u16, "폴더 이름은 100자 이하여야 합니다") }
+    if find_folder_by_parent_name(folder.parent_id, name.clone())? is .Some(other) {
+        if other.id != folder_id { return error_response(409u16, "같은 위치에 이미 존재하는 폴더입니다") }
+    }
+    match rename_folder(folder_id, name)? {
+        .Some(_) => match folder_out_by_id(folder_id)? {
+            .Some(out) => json_response(200u16, out),
+            .None => error_response(404u16, "폴더를 찾을 수 없습니다"),
+        },
+        .None => error_response(404u16, "폴더를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_move_folder(folder_id: i64, body: Vec<u8>)
+    -> HttpResponse needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let folder = match get_folder(folder_id)? {
+        .Some(f) => f,
+        .None => return error_response(404u16, "폴더를 찾을 수 없습니다"),
+    }
+    let parsed: FolderMoveBody = match decode_body<FolderMoveBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    let target = parsed.parent_id
+    if target is .Some(pid) {
+        if get_folder(pid)?.is_none() { return error_response(404u16, "폴더를 찾을 수 없습니다") }
+        if pid == folder_id { return error_response(400u16, "폴더를 자기 자신이나 하위 폴더로 이동할 수 없습니다") }
+        let descendants = folder_descendant_ids(folder_id)?
+        if descendants.contains(pid) {
+            return error_response(400u16, "폴더를 자기 자신이나 하위 폴더로 이동할 수 없습니다")
+        }
+    }
+    if find_folder_by_parent_name(target, folder.name.clone())? is .Some(other) {
+        if other.id != folder_id { return error_response(409u16, "같은 위치에 이미 존재하는 폴더입니다") }
+    }
+    match move_folder(folder_id, target)? {
+        .Some(_) => match folder_out_by_id(folder_id)? {
+            .Some(out) => json_response(200u16, out),
+            .None => error_response(404u16, "폴더를 찾을 수 없습니다"),
+        },
+        .None => error_response(404u16, "폴더를 찾을 수 없습니다"),
+    }
+}
+
+fn handle_delete_folder(folder_id: i64, data_dir: str)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    if get_folder(folder_id)?.is_none() {
+        return error_response(404u16, "폴더를 찾을 수 없습니다")
+    }
+    let ids = folder_descendant_ids(folder_id)?
+    for i in 0..ids.len() {
+        let media_ids = list_media_ids_by_folder(ids[i])?
+        for j in 0..media_ids.len() {
+            delete_media_by_id(media_ids[j], data_dir)?
+        }
+    }
+    let k = ids.len()
+    while k > 0u64 {
+        k -= 1u64
+        delete_folder_row(ids[k])?
+    }
+    ok_response()
+}
+
+fn handle_move_media(media_id: i64, body: Vec<u8>, data_dir: str,
+                     cache: std.sync.Shared<std.sync.Mutex<ComicCache>>)
+    -> HttpResponse needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    if get_media_row(media_id)?.is_none() {
+        return error_response(404u16, "미디어를 찾을 수 없습니다")
+    }
+    let parsed: MediaMoveBody = match decode_body<MediaMoveBody>(body) {
+        .Some(v) => v,
+        .None => return error_response(400u16, "요청 형식이 올바르지 않습니다"),
+    }
+    if parsed.folder_id is .Some(fid) {
+        if get_folder(fid)?.is_none() { return error_response(404u16, "폴더를 찾을 수 없습니다") }
+    }
+    move_media_folder(media_id, parsed.folder_id)?
+    match media_detail(media_id, data_dir, cache)? {
+        .Some(out) => json_response(200u16, out),
+        .None => error_response(404u16, "미디어를 찾을 수 없습니다"),
+    }
 }
 
 // ---------------------------------------------------------------- comic handlers
@@ -1059,6 +1276,10 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
                 let body = req.body.clone()
                 return handle_start_transcode(media_id, body, cache, data_dir)?
             }
+            if segs.len() == 4u64 && segs[3] == "move" && req.method == "POST" {
+                let body = req.body.clone()
+                return handle_move_media(media_id, body, data_dir, cache)?
+            }
             if segs.len() == 4u64 && segs[3] == "download" {
                 if req.method == "GET" || req.method == "HEAD" {
                     let variant = query_param(req.query, "variant")
@@ -1117,6 +1338,34 @@ fn route_request(mut reader: ConnReader, mut req: HttpRequest, fd: std.os.Fd, da
             if segs.len() == 4u64 && req.method == "POST" {
                 if segs[3] == "cancel" { return handle_cancel_transcode(tid)? }
                 if segs[3] == "retry" { return handle_retry_transcode(tid)? }
+            }
+        }
+        return error_response(404u16, "Not Found")
+    }
+
+    // /api/folders...
+    if segs.len() >= 2u64 && segs[1] == "folders" {
+        if segs.len() == 2u64 {
+            if req.method == "GET" { return handle_list_folders()? }
+            if req.method == "POST" {
+                let body = req.body.clone()
+                return handle_create_folder(body)?
+            }
+        }
+        if segs.len() >= 3u64 {
+            let folder_id = parse_id(segs[2]) ?? return error_response(404u16, "폴더를 찾을 수 없습니다")
+            if segs.len() == 3u64 {
+                if req.method == "PATCH" {
+                    let body = req.body.clone()
+                    return handle_rename_folder(folder_id, body)?
+                }
+                if req.method == "DELETE" {
+                    return handle_delete_folder(folder_id, data_dir)?
+                }
+            }
+            if segs.len() == 4u64 && segs[3] == "move" && req.method == "POST" {
+                let body = req.body.clone()
+                return handle_move_folder(folder_id, body)?
             }
         }
         return error_response(404u16, "Not Found")

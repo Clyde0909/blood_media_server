@@ -16,6 +16,7 @@ pub struct MediaRow {
     pub mime: str,
     pub size: i64,
     pub rel_path: str,
+    pub folder_id: Option<i64>,
     pub duration: Option<f64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
@@ -44,6 +45,26 @@ pub struct PresetRow {
     pub crf: i64,
     pub audio_bitrate: i64,
     pub created_at: str,
+}
+
+@derive(sql.Row)
+pub struct FolderRow {
+    pub id: i64,
+    pub name: str,
+    pub parent_id: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+pub struct FolderWithCountsRow {
+    pub id: i64,
+    pub name: str,
+    pub parent_id: Option<i64>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub media_count: i64,
+    pub folder_count: i64,
 }
 
 @derive(sql.Row)
@@ -82,6 +103,8 @@ pub struct MediaQuery {
     pub kind: Option<str>,
     pub tag_id: Option<i64>,
     pub q: Option<str>,
+    pub folder_id: Option<i64>,
+    pub folder_root: bool,
     pub limit: i64,
     pub offset: i64,
 }
@@ -92,6 +115,13 @@ pub struct MediaPage {
 }
 
 pub const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS media (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -101,6 +131,7 @@ CREATE TABLE IF NOT EXISTS media (
     mime TEXT NOT NULL,
     size INTEGER NOT NULL DEFAULT 0,
     rel_path TEXT NOT NULL DEFAULT '',
+    folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
     duration REAL,
     width INTEGER,
     height INTEGER,
@@ -153,6 +184,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at);
 CREATE INDEX IF NOT EXISTS idx_media_tags_tag ON media_tags(tag_id);
@@ -162,6 +194,9 @@ CREATE INDEX IF NOT EXISTS idx_transcodes_media ON transcodes(media_id);
 
 pub fn init_db() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
+    // Existing databases created before folders existed need the column added.
+    let _ = try { sql.exec("ALTER TABLE media ADD COLUMN folder_id INTEGER", [])? } catch { _ => 0i64 }
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_media_folder ON media(folder_id)", [])?
     let now = now_iso()
     let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM presets", [])?
     if count == 0 {
@@ -276,16 +311,17 @@ pub fn delete_preset(id: i64) needs { sql.Db } fails { sql.Error } {
 
 // ---------------------------------------------------------------- media
 
-pub fn create_media(name: str, original_name: str, kind: str, ext: str, mime: str)
+pub fn create_media(name: str, original_name: str, kind: str, ext: str, mime: str, folder_id: Option<i64>)
     -> i64 needs {  sql.Db, std.sys.Clock  } fails {  sql.Error  }
 {
     let now = now_iso()
+    let folder_val = match folder_id { .Some(v) => sql.int(v), .None => sql.null() }
     let row = sql.returning_one<IdRow>(
         """
-           INSERT INTO media(name, original_name, kind, ext, mime, size, rel_path, created_at, updated_at)
-           VALUES (?,?,?,?,?,0,'',?,?) RETURNING id
+           INSERT INTO media(name, original_name, kind, ext, mime, size, rel_path, folder_id, created_at, updated_at)
+           VALUES (?,?,?,?,?,0,'',?,?,?) RETURNING id
         """,
-        [sql.text(name), sql.text(original_name), sql.text(kind), sql.text(ext), sql.text(mime), sql.text(now.clone()), sql.text(now)],
+        [sql.text(name), sql.text(original_name), sql.text(kind), sql.text(ext), sql.text(mime), folder_val, sql.text(now.clone()), sql.text(now)],
     )?
     row.id
 }
@@ -318,7 +354,7 @@ pub fn rename_media(id: i64, name: str) needs { sql.Db, std.sys.Clock } fails { 
 
 pub fn get_media_row(id: i64) -> Option<MediaRow> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<MediaRow>(
-        "SELECT id, name, original_name, kind, ext, mime, size, rel_path, duration, width, height, created_at, updated_at FROM media WHERE id=?",
+        "SELECT id, name, original_name, kind, ext, mime, size, rel_path, folder_id, duration, width, height, created_at, updated_at FROM media WHERE id=?",
         [sql.int(id)],
     )?
 }
@@ -352,6 +388,12 @@ pub fn list_media(q: MediaQuery) -> MediaPage  needs {  sql.Db  } fails {  sql.E
         where_text.push(" AND EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id = ?)")
         params.push(sql.int(tid))
     }
+    if q.folder_root {
+        where_text.push(" AND m.folder_id IS NULL")
+    } else if q.folder_id is .Some(fid) {
+        where_text.push(" AND m.folder_id = ?")
+        params.push(sql.int(fid))
+    }
     if q.q is .Some(text) {
         if text.trim().len() > 0 {
             let pattern = "%${escape_like(text.trim())}%"
@@ -364,10 +406,113 @@ pub fn list_media(q: MediaQuery) -> MediaPage  needs {  sql.Db  } fails {  sql.E
     params.push(sql.int(limit))
     params.push(sql.int(offset))
     let items = sql.query_as<MediaRow>(
-        "SELECT m.id, m.name, m.original_name, m.kind, m.ext, m.mime, m.size, m.rel_path, m.duration, m.width, m.height, m.created_at, m.updated_at FROM media m WHERE 1=1$where_text ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?",
+        "SELECT m.id, m.name, m.original_name, m.kind, m.ext, m.mime, m.size, m.rel_path, m.folder_id, m.duration, m.width, m.height, m.created_at, m.updated_at FROM media m WHERE 1=1$where_text ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?",
         params,
     )?
     MediaPage { items, total }
+}
+
+// ---------------------------------------------------------------- folders
+
+pub fn list_folders() -> Vec<FolderWithCountsRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FolderWithCountsRow>(
+        """
+        SELECT f.id, f.name, f.parent_id, f.created_at, f.updated_at,
+               (SELECT COUNT(*) FROM media m WHERE m.folder_id = f.id) AS media_count,
+               (SELECT COUNT(*) FROM folders c WHERE c.parent_id = f.id) AS folder_count
+        FROM folders f ORDER BY f.name COLLATE NOCASE, f.id
+        """,
+        [],
+    )?
+}
+
+pub fn get_folder(id: i64) -> Option<FolderRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<FolderRow>(
+        "SELECT id, name, parent_id, created_at, updated_at FROM folders WHERE id=?",
+        [sql.int(id)],
+    )?
+}
+
+pub fn find_folder_by_parent_name(parent_id: Option<i64>, name: str) -> Option<FolderRow> needs { sql.Db } fails { sql.Error } {
+    match parent_id {
+        .Some(pid) => sql.query_opt<FolderRow>(
+            "SELECT id, name, parent_id, created_at, updated_at FROM folders WHERE parent_id=? AND name=? COLLATE NOCASE",
+            [sql.int(pid), sql.text(name)],
+        )?,
+        .None => sql.query_opt<FolderRow>(
+            "SELECT id, name, parent_id, created_at, updated_at FROM folders WHERE parent_id IS NULL AND name=? COLLATE NOCASE",
+            [sql.text(name)],
+        )?,
+    }
+}
+
+pub fn create_folder(name: str, parent_id: Option<i64>) -> FolderRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_iso()
+    let parent_val = match parent_id { .Some(v) => sql.int(v), .None => sql.null() }
+    sql.returning_one<FolderRow>(
+        "INSERT INTO folders(name, parent_id, created_at, updated_at) VALUES (?,?,?,?) RETURNING id, name, parent_id, created_at, updated_at",
+        [sql.text(name), parent_val, sql.text(now.clone()), sql.text(now)],
+    )?
+}
+
+pub fn rename_folder(id: i64, name: str) -> Option<FolderRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.query_opt<FolderRow>(
+        "UPDATE folders SET name=?, updated_at=? WHERE id=? RETURNING id, name, parent_id, created_at, updated_at",
+        [sql.text(name), sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn move_folder(id: i64, parent_id: Option<i64>) -> Option<FolderRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parent_val = match parent_id { .Some(v) => sql.int(v), .None => sql.null() }
+    sql.query_opt<FolderRow>(
+        "UPDATE folders SET parent_id=?, updated_at=? WHERE id=? RETURNING id, name, parent_id, created_at, updated_at",
+        [parent_val, sql.text(now_iso()), sql.int(id)],
+    )?
+}
+
+pub fn delete_folder_row(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM folders WHERE id=?", [sql.int(id)])?
+}
+
+pub fn move_media_folder(media_id: i64, folder_id: Option<i64>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let folder_val = match folder_id { .Some(v) => sql.int(v), .None => sql.null() }
+    let _ = sql.exec(
+        "UPDATE media SET folder_id=?, updated_at=? WHERE id=?",
+        [folder_val, sql.text(now_iso()), sql.int(media_id)],
+    )?
+}
+
+pub fn folder_descendant_ids(root_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let all = list_folders()?
+    let out: Vec<i64> = []
+    let queue: Vec<i64> = []
+    queue.push(root_id)
+    let index = 0u64
+    while index < queue.len() {
+        let current = queue[index]
+        out.push(current)
+        for i in 0..all.len() {
+            if all[i].parent_id is .Some(pid) {
+                if pid == current {
+                    queue.push(all[i].id)
+                }
+            }
+        }
+        index += 1u64
+    }
+    out
+}
+
+pub fn list_media_ids_by_folder(folder_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<IdRow>(
+        "SELECT id FROM media WHERE folder_id=? ORDER BY id",
+        [sql.int(folder_id)],
+    )?
+    let out: Vec<i64> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
 }
 
 // ---------------------------------------------------------------- tags

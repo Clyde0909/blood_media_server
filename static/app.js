@@ -85,6 +85,11 @@ const state = {
   uploadSeq: 0,
   pollingStarted: false,
   loginError: null,
+  folders: [],
+  currentFolderId: null,
+  dragPayload: null,
+  contextActions: [],
+  uploadTargetFolderId: undefined,
 };
 
 /* ============================================================
@@ -206,6 +211,341 @@ function bindLogin() {
   });
 }
 
+
+function isFileDragEvent(e) {
+  return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+}
+
+function clearDragHighlight() {
+  $$('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+}
+
+/* ============================================================
+ * 폴더 / 파일 관리
+ * ============================================================ */
+function folderById(id) {
+  return state.folders.find((f) => f.id === id) || null;
+}
+
+function childFolders(parentId) {
+  const pid = parentId ?? null;
+  return state.folders
+    .filter((f) => (f.parent_id ?? null) === pid)
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+function folderTrail(id) {
+  const trail = [];
+  const seen = new Set();
+  let cur = id ?? null;
+  while (cur !== null && !seen.has(cur)) {
+    seen.add(cur);
+    const f = folderById(cur);
+    if (!f) break;
+    trail.unshift(f);
+    cur = f.parent_id ?? null;
+  }
+  return trail;
+}
+
+function folderPathLabel(id) {
+  const trail = folderTrail(id);
+  if (!trail.length) return t('folders.root');
+  return trail.map((f) => f.name).join(' / ');
+}
+
+function folderSubtreeIds(rootId) {
+  const out = [];
+  const queue = [rootId];
+  while (queue.length) {
+    const current = queue.shift();
+    out.push(current);
+    for (const f of state.folders) {
+      if ((f.parent_id ?? null) === current) queue.push(f.id);
+    }
+  }
+  return out;
+}
+
+function folderCardHtml(f) {
+  return `<div class="folder-card" data-folder-id="${f.id}" draggable="true">
+    <div class="folder-icon">▰</div>
+    <div class="folder-body">
+      <div class="folder-name" title="${esc(f.name)}">${esc(f.name)}</div>
+      <div class="folder-meta">${esc(t('folders.count', { folders: f.folder_count, media: f.media_count }))}</div>
+    </div>
+    <button class="folder-menu" data-folder-menu="${f.id}" title="${esc(t('context.more'))}">⋮</button>
+  </div>`;
+}
+
+function renderBreadcrumb() {
+  const el = $('#folder-breadcrumb');
+  if (!el) return;
+  const trail = folderTrail(state.currentFolderId);
+  let html = `<button class="crumb ${state.currentFolderId === null ? 'current' : ''}" data-crumb-folder="">${esc(t('folders.root'))}</button>`;
+  for (const f of trail) {
+    html += `<span class="crumb-sep">/</span><button class="crumb ${f.id === state.currentFolderId ? 'current' : ''}" data-crumb-folder="${f.id}">${esc(f.name)}</button>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderFolders() {
+  const grid = $('#folder-grid');
+  if (!grid) return;
+  const items = childFolders(state.currentFolderId);
+  grid.innerHTML = items.map(folderCardHtml).join('');
+  grid.classList.toggle('hidden', items.length === 0);
+}
+
+function renderFolderArea() {
+  renderBreadcrumb();
+  renderFolders();
+}
+
+async function loadFolders() {
+  try {
+    const data = await api('/api/folders');
+    state.folders = data.items || [];
+    if (state.currentFolderId !== null && !state.folders.some((f) => f.id === state.currentFolderId)) {
+      state.currentFolderId = null;
+    }
+    renderFolderArea();
+    if (state.view === 'media') renderMediaView();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+function setCurrentFolder(id) {
+  const next = id === null || id === undefined || id === '' ? null : Number(id);
+  if (next === state.currentFolderId) return;
+  state.currentFolderId = next;
+  closeContextMenu();
+  renderFolderArea();
+  loadMedia(true);
+}
+
+async function refreshMediaArea() {
+  await loadFolders();
+  if (state.view === 'media') await loadMedia(true);
+  else if (state.view === 'comics') await loadComics(true);
+}
+
+async function createFolder(parentId = state.currentFolderId) {
+  const name = prompt(t('folders.newPrompt'), '');
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  try {
+    await api('/api/folders', { method: 'POST', body: { name: trimmed, parent_id: parentId ?? null } });
+    toast(t('folders.created'), 'success');
+    await loadFolders();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+async function renameFolderAction(folder) {
+  const next = prompt(t('folders.renamePrompt'), folder.name);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === folder.name) return;
+  try {
+    await api(`/api/folders/${folder.id}`, { method: 'PATCH', body: { name: trimmed } });
+    toast(t('folders.renamed'), 'success');
+    await refreshMediaArea();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+async function renameMediaAction(m) {
+  const next = prompt(t('detail.renamePrompt'), m.name);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === m.name) return;
+  try {
+    const updated = await api(`/api/media/${m.id}`, { method: 'PATCH', body: { name: trimmed } });
+    if (state.detail && state.detail.id === m.id) state.detail = updated;
+    toast(t('detail.renamed'), 'success');
+    await refreshMediaArea();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+async function deleteFolderAction(folder) {
+  if (!confirm(t('folders.deleteConfirm', { name: folder.name }))) return;
+  const parentId = folder.parent_id ?? null;
+  const subtree = new Set(folderSubtreeIds(folder.id));
+  try {
+    await api(`/api/folders/${folder.id}`, { method: 'DELETE' });
+    if (state.currentFolderId !== null && subtree.has(state.currentFolderId)) {
+      state.currentFolderId = parentId;
+    }
+    toast(t('folders.deleted'), 'success');
+    await refreshMediaArea();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+async function handleInternalDrop(payload, targetFolderId) {
+  if (!payload) return;
+  try {
+    if (payload.type === 'media') {
+      const m = findMedia(payload.id);
+      if (m && (m.folder_id ?? null) === (targetFolderId ?? null)) return;
+      await api(`/api/media/${payload.id}/move`, { method: 'POST', body: { folder_id: targetFolderId ?? null } });
+      toast(t('folders.moved'), 'success');
+      await refreshMediaArea();
+    } else if (payload.type === 'folder') {
+      if (targetFolderId === payload.id) return;
+      if (targetFolderId !== null && folderSubtreeIds(payload.id).includes(targetFolderId)) {
+        toast(t('error.folderMoveInvalid'));
+        return;
+      }
+      const f = folderById(payload.id);
+      if (f && (f.parent_id ?? null) === (targetFolderId ?? null)) return;
+      await api(`/api/folders/${payload.id}/move`, { method: 'POST', body: { parent_id: targetFolderId ?? null } });
+      toast(t('folders.moved'), 'success');
+      await refreshMediaArea();
+    }
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+  }
+}
+
+/* ---------- 커스텀 우클릭 메뉴 ---------- */
+function closeContextMenu() {
+  const menu = $('#context-menu');
+  if (!menu) return;
+  menu.classList.add('hidden');
+  menu.innerHTML = '';
+  state.contextActions = [];
+}
+
+function openContextMenu(x, y, items) {
+  const menu = $('#context-menu');
+  if (!menu) return;
+  state.contextActions = items;
+  menu.innerHTML = items.map((item, idx) => {
+    if (item.separator) return '<div class="cm-sep"></div>';
+    return `<button class="cm-item ${item.danger ? 'danger' : ''}" data-cm-idx="${idx}">${item.icon ? `<span class="cm-icon">${item.icon}</span>` : ''}<span>${esc(item.label)}</span></button>`;
+  }).join('');
+  menu.classList.remove('hidden');
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - rect.width - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - rect.height - 6))}px`;
+}
+
+function mediaContextItems(m) {
+  const openLabel = m.kind === 'comic' ? t('media.action.read') : m.kind === 'file' ? t('media.action.info') : t('media.action.open');
+  return [
+    { icon: '▶', label: openLabel, action: () => openMediaItem(m.id, m.kind) },
+    { icon: '⬇', label: t('common.download'), action: () => { window.location.href = `/api/media/${m.id}/download`; } },
+    { separator: true },
+    { icon: '✎', label: t('folders.rename'), action: () => renameMediaAction(m) },
+    { icon: '➜', label: t('folders.moveTo'), action: () => openMovePicker('media', m) },
+    { separator: true },
+    { icon: '✕', label: t('common.delete'), danger: true, action: () => deleteMedia(m.id) },
+  ];
+}
+
+function mediaContextMenu(m, x, y) {
+  openContextMenu(x, y, mediaContextItems(m));
+}
+
+function folderContextItems(f) {
+  return [
+    { icon: '▰', label: t('common.open'), action: () => setCurrentFolder(f.id) },
+    { icon: '＋', label: t('folders.uploadHere'), action: () => { state.uploadTargetFolderId = f.id; $('#file-input').click(); } },
+    { separator: true },
+    { icon: '✎', label: t('folders.rename'), action: () => renameFolderAction(f) },
+    { icon: '➜', label: t('folders.moveTo'), action: () => openMovePicker('folder', f) },
+    { separator: true },
+    { icon: '✕', label: t('common.delete'), danger: true, action: () => deleteFolderAction(f) },
+  ];
+}
+
+function folderContextMenu(f, x, y) {
+  openContextMenu(x, y, folderContextItems(f));
+}
+
+function backgroundContextMenu(x, y) {
+  openContextMenu(x, y, [
+    { icon: '＋', label: t('folders.new'), action: () => createFolder(state.currentFolderId) },
+    { icon: '⬆', label: t('folders.uploadHere'), action: () => { state.uploadTargetFolderId = state.currentFolderId; $('#file-input').click(); } },
+    { icon: '↻', label: t('common.refresh'), action: () => { loadFolders(); loadMedia(true); } },
+  ]);
+}
+
+/* ---------- 이동 대상 폴더 선택 ---------- */
+function closeMovePicker() {
+  const root = $('#picker-root');
+  if (root) root.innerHTML = '';
+}
+
+async function openMovePicker(kind, item) {
+  try {
+    await loadFolders();
+  } catch (e) {
+    if (!e.isAuth) toast(e.message);
+    return;
+  }
+  const currentLocation = kind === 'media' ? (item.folder_id ?? null) : (item.parent_id ?? null);
+  const invalidIds = new Set();
+  if (kind === 'folder') {
+    for (const id of folderSubtreeIds(item.id)) invalidIds.add(id);
+  }
+  const sorted = state.folders.slice().sort((a, b) =>
+    folderPathLabel(a.id).localeCompare(folderPathLabel(b.id), undefined, { numeric: true, sensitivity: 'base' })
+  );
+  let listHtml = `<button class="picker-item" data-move-target="" ${currentLocation === null ? 'disabled' : ''}>
+    <span class="picker-icon">▰</span><span>${esc(t('folders.root'))}</span>
+  </button>`;
+  for (const f of sorted) {
+    const disabled = invalidIds.has(f.id) || f.id === currentLocation;
+    listHtml += `<button class="picker-item" data-move-target="${f.id}" ${disabled ? 'disabled' : ''}>
+      <span class="picker-icon">▰</span><span>${esc(folderPathLabel(f.id))}</span>
+    </button>`;
+  }
+  const root = $('#picker-root');
+  root.innerHTML = `<div class="picker-backdrop" id="picker-backdrop">
+    <div class="picker-modal" role="dialog" aria-modal="true">
+      <div class="picker-head">
+        <strong>${esc(t('folders.moveTitle'))}</strong>
+        <button class="icon-btn" id="picker-close" title="${esc(t('common.close'))}">✕</button>
+      </div>
+      <div class="picker-list">${listHtml}</div>
+    </div>
+  </div>`;
+  $('#picker-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'picker-backdrop') closeMovePicker();
+  });
+  $('#picker-close').addEventListener('click', closeMovePicker);
+  $$('[data-move-target]', root).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const raw = btn.dataset.moveTarget;
+      const targetId = raw === '' ? null : Number(raw);
+      closeMovePicker();
+      try {
+        if (kind === 'media') {
+          await api(`/api/media/${item.id}/move`, { method: 'POST', body: { folder_id: targetId } });
+        } else {
+          await api(`/api/folders/${item.id}/move`, { method: 'POST', body: { parent_id: targetId } });
+        }
+        toast(t('folders.moved'), 'success');
+        await refreshMediaArea();
+      } catch (e) {
+        if (!e.isAuth) toast(e.message);
+      }
+    });
+  });
+}
+
 /* ============================================================
  * 미디어 목록 / 카드
  * ============================================================ */
@@ -250,10 +590,10 @@ function cardHtml(m) {
   const tags = (m.tags || []).map((t) => `<span class="tag-pill">${esc(t.name)}</span>`).join('');
   const dur = kind === 'video' && m.duration ? `<span class="duration">${formatDuration(m.duration)}</span>` : '';
   const img = kind === 'image'
-    ? `<img src="/api/media/${m.id}/stream/original" loading="lazy" alt="">`
+    ? `<img src="/api/media/${m.id}/stream/original" loading="lazy" alt="" draggable="false">`
     : '';
   const openLabel = kind === 'comic' ? t('media.action.read') : kind === 'file' ? t('media.action.info') : t('media.action.open');
-  return `<div class="card" data-id="${m.id}" data-kind="${kind}">
+  return `<div class="card" data-id="${m.id}" data-media-id="${m.id}" data-kind="${kind}" data-folder-id="${m.folder_id ?? ''}" draggable="true">
     <div class="thumb kind-${kind}">
       ${img}
       <span class="kind-ico">${kindIcon(kind)}</span>
@@ -268,6 +608,7 @@ function cardHtml(m) {
     <div class="card-actions">
       <button class="btn small" data-act="open">${openLabel}</button>
       <a class="btn small icon" data-act="download" href="/api/media/${m.id}/download" download title="${esc(t('common.download'))}">⬇</a>
+      <button class="btn small icon" data-act="menu" title="${esc(t('context.more'))}">⋮</button>
       <button class="btn small icon danger" data-act="delete" title="${esc(t('common.delete'))}">✕</button>
     </div>
   </div>`;
@@ -291,8 +632,10 @@ async function deleteMedia(id) {
     toast(t('media.deleted'), 'success');
     if (state.detail && state.detail.id === id) closeModal();
     refreshTags();
-    if (state.view === 'media') await loadMedia(true);
-    else if (state.view === 'comics') await loadComics(true);
+    if (state.view === 'media') {
+      await loadFolders();
+      await loadMedia(true);
+    } else if (state.view === 'comics') await loadComics(true);
     else if (state.view === 'jobs') await loadJobs();
     poll();
   } catch (e) {
@@ -310,8 +653,43 @@ function bindMediaGrid(grid) {
     const act = actEl ? actEl.dataset.act : 'open';
     if (act === 'download') return; // 기본 링크 동작
     e.preventDefault();
+    if (act === 'menu') {
+      e.stopPropagation();
+      const m = findMedia(id);
+      if (m) {
+        const rect = actEl.getBoundingClientRect();
+        mediaContextMenu(m, rect.left, rect.bottom + 4);
+      }
+      return;
+    }
     if (act === 'delete') { deleteMedia(id); return; }
     openMediaItem(id, kind);
+  });
+
+  grid.addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.card[data-media-id]');
+    if (!card) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const m = findMedia(Number(card.dataset.mediaId));
+    if (m) mediaContextMenu(m, e.clientX, e.clientY);
+  });
+
+  grid.addEventListener('dragstart', (e) => {
+    const card = e.target.closest('.card[data-media-id]');
+    if (!card) return;
+    state.dragPayload = { type: 'media', id: Number(card.dataset.mediaId) };
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', `media:${state.dragPayload.id}`);
+    } catch { /* ignore */ }
+    card.classList.add('dragging');
+  });
+  grid.addEventListener('dragend', (e) => {
+    const card = e.target.closest('.card');
+    if (card) card.classList.remove('dragging');
+    state.dragPayload = null;
+    clearDragHighlight();
   });
 }
 
@@ -326,6 +704,8 @@ async function loadMedia(reset = true) {
   if (state.kind !== 'all') params.set('kind', state.kind);
   if (state.tagId !== null) params.set('tag_id', String(state.tagId));
   if (state.q.trim()) params.set('q', state.q.trim());
+  if (state.currentFolderId === null) params.set('folder_id', 'root');
+  else params.set('folder_id', String(state.currentFolderId));
   params.set('limit', '60');
   params.set('offset', String(offset));
   try {
@@ -349,12 +729,18 @@ function renderMediaView() {
   const loadMore = $('#load-more');
   const meta = $('#media-meta');
   const items = state.media.items;
+  renderFolderArea();
+  const hasFolders = childFolders(state.currentFolderId).length > 0;
+  const filtered = state.q.trim() || state.kind !== 'all' || state.tagId !== null;
   meta.textContent = t('media.count', { count: state.media.total });
   if (!items.length) {
     grid.innerHTML = '';
-    empty.classList.remove('hidden');
-    const filtered = state.q.trim() || state.kind !== 'all' || state.tagId !== null;
-    emptyText.textContent = filtered ? t('media.emptyFiltered') : t('media.emptyAll');
+    if (!hasFolders || filtered) {
+      empty.classList.remove('hidden');
+      emptyText.textContent = filtered ? t('media.emptyFiltered') : t('media.emptyAll');
+    } else {
+      empty.classList.add('hidden');
+    }
     loadMore.classList.add('hidden');
     return;
   }
@@ -398,13 +784,15 @@ function renderComicsView() {
 /* ============================================================
  * 업로드 (XHR 스트리밍, 용량 제한 없음)
  * ============================================================ */
-function handleFiles(fileList, reopenAfterHidden = false) {
+function handleFiles(fileList, targetFolderId) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
+  const folderId = targetFolderId === undefined ? state.currentFolderId : targetFolderId;
   for (const file of files) {
     state.uploads.push({
       uid: ++state.uploadSeq,
       file,
+      folderId,
       status: 'waiting',
       progress: 0,
       loaded: 0,
@@ -420,6 +808,12 @@ function handleFiles(fileList, reopenAfterHidden = false) {
   $('#upload-panel').classList.remove('hidden');
   renderUploadList();
   pumpUploads();
+}
+
+function updateUploadClearButton() {
+  const btn = $('#upload-clear-finished');
+  if (!btn) return;
+  btn.disabled = !state.uploads.some((u) => u.status !== 'uploading' && u.status !== 'waiting');
 }
 
 function renderUploadList() {
@@ -439,6 +833,7 @@ function renderUploadList() {
     u.el = list.querySelector(`[data-uid="${u.uid}"]`);
     updateUploadRow(u);
   }
+  updateUploadClearButton();
 }
 
 function updateUploadRow(u) {
@@ -469,6 +864,7 @@ function updateUploadRow(u) {
     status.classList.add('error');
   }
   status.textContent = text;
+  updateUploadClearButton();
 }
 
 function pumpUploads() {
@@ -491,6 +887,7 @@ function startUpload(u) {
   u.xhr = xhr;
   xhr.open('POST', '/api/media/upload');
   xhr.setRequestHeader('X-File-Name', encodeURIComponent(u.file.name));
+  xhr.setRequestHeader('X-Folder-Id', u.folderId === null || u.folderId === undefined ? 'root' : String(u.folderId));
   xhr.setRequestHeader('Content-Type', u.file.type || 'application/octet-stream');
   xhr.upload.onprogress = (e) => {
     if (!e.lengthComputable) return;
@@ -569,9 +966,16 @@ function cancelUpload(uid) {
 
 function afterUploadSuccess(u, data) {
   refreshTags();
+  loadFolders();
   if (state.view === 'media') loadMedia(true);
   else if (state.view === 'comics' && data && data.kind === 'comic') loadComics(true);
   setTimeout(poll, 300);
+}
+
+function clearFinishedUploads() {
+  state.uploads = state.uploads.filter((u) => u.status === 'uploading' || u.status === 'waiting');
+  renderUploadList();
+  if (!state.uploads.length) $('#upload-panel').classList.add('hidden');
 }
 
 function closeUploadPanel() {
@@ -1426,6 +1830,7 @@ function populateLanguageSelects() {
 
 function applyLanguage() {
   I18n.apply(document);
+  closeContextMenu();
   populateLanguageSelects();
   renderKindFilters();
   renderTagFilters();
@@ -1449,11 +1854,139 @@ function setView(view) {
   state.view = view;
   $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== `view-${view}`));
   $$('#nav button').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === view));
+  closeContextMenu();
   if (view !== 'media') $('#load-more').classList.add('hidden');
-  if (view === 'media') loadMedia(true);
+  if (view === 'media') {
+    loadFolders();
+    loadMedia(true);
+  }
   else if (view === 'comics') loadComics(true);
   else if (view === 'jobs') loadJobs();
   else if (view === 'settings') loadSettings();
+}
+
+
+function bindFolderArea() {
+  const grid = $('#folder-grid');
+  const crumb = $('#folder-breadcrumb');
+
+  grid.addEventListener('click', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    const id = Number(card.dataset.folderId);
+    const menuBtn = e.target.closest('[data-folder-menu]');
+    if (menuBtn) {
+      e.stopPropagation();
+      const f = folderById(id);
+      if (f) {
+        const rect = menuBtn.getBoundingClientRect();
+        folderContextMenu(f, rect.left, rect.bottom + 4);
+      }
+      return;
+    }
+    setCurrentFolder(id);
+  });
+
+  grid.addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const f = folderById(Number(card.dataset.folderId));
+    if (f) folderContextMenu(f, e.clientX, e.clientY);
+  });
+
+  grid.addEventListener('dragstart', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    state.dragPayload = { type: 'folder', id: Number(card.dataset.folderId) };
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', `folder:${state.dragPayload.id}`);
+    } catch { /* ignore */ }
+    card.classList.add('dragging');
+  });
+  grid.addEventListener('dragend', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (card) card.classList.remove('dragging');
+    state.dragPayload = null;
+    clearDragHighlight();
+  });
+
+  grid.addEventListener('dragover', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    const fileDrag = isFileDragEvent(e);
+    if (!state.dragPayload && !fileDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = state.dragPayload ? 'move' : 'copy';
+    card.classList.add('drag-over');
+  });
+  grid.addEventListener('dragleave', (e) => {
+    const card = e.target.closest('.folder-card');
+    if (card) card.classList.remove('drag-over');
+  });
+  grid.addEventListener('drop', async (e) => {
+    const card = e.target.closest('.folder-card');
+    if (!card) return;
+    const fileDrag = isFileDragEvent(e);
+    if (!state.dragPayload && !fileDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    card.classList.remove('drag-over');
+    clearDragHighlight();
+    $('#drop-overlay').classList.add('hidden');
+    const targetId = Number(card.dataset.folderId);
+    const payload = state.dragPayload;
+    state.dragPayload = null;
+    if (payload) {
+      await handleInternalDrop(payload, targetId);
+    } else if (e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleFiles(e.dataTransfer.files, targetId);
+    }
+  });
+
+  crumb.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-crumb-folder]');
+    if (!btn) return;
+    const raw = btn.dataset.crumbFolder;
+    setCurrentFolder(raw === '' ? null : Number(raw));
+  });
+  crumb.addEventListener('dragover', (e) => {
+    const btn = e.target.closest('[data-crumb-folder]');
+    if (!btn) return;
+    const fileDrag = isFileDragEvent(e);
+    if (!state.dragPayload && !fileDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = state.dragPayload ? 'move' : 'copy';
+    btn.classList.add('drag-over');
+  });
+  crumb.addEventListener('dragleave', (e) => {
+    const btn = e.target.closest('[data-crumb-folder]');
+    if (btn) btn.classList.remove('drag-over');
+  });
+  crumb.addEventListener('drop', async (e) => {
+    const btn = e.target.closest('[data-crumb-folder]');
+    if (!btn) return;
+    const fileDrag = isFileDragEvent(e);
+    if (!state.dragPayload && !fileDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    btn.classList.remove('drag-over');
+    clearDragHighlight();
+    $('#drop-overlay').classList.add('hidden');
+    const raw = btn.dataset.crumbFolder;
+    const targetId = raw === '' ? null : Number(raw);
+    const payload = state.dragPayload;
+    state.dragPayload = null;
+    if (payload) {
+      await handleInternalDrop(payload, targetId);
+    } else if (e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleFiles(e.dataTransfer.files, targetId);
+    }
+  });
 }
 
 function bindGlobalEvents() {
@@ -1494,49 +2027,83 @@ function bindGlobalEvents() {
   });
 
   // 업로드
-  $('#upload-btn').addEventListener('click', () => $('#file-input').click());
+  $('#upload-btn').addEventListener('click', () => {
+    state.uploadTargetFolderId = undefined;
+    $('#file-input').click();
+  });
   $('#file-input').addEventListener('change', (e) => {
-    handleFiles(e.target.files);
+    const target = state.uploadTargetFolderId;
+    state.uploadTargetFolderId = undefined;
+    handleFiles(e.target.files, target === undefined ? (state.view === 'media' ? state.currentFolderId : null) : target);
     e.target.value = '';
   });
   $('#upload-close').addEventListener('click', closeUploadPanel);
+  $('#upload-clear-finished').addEventListener('click', clearFinishedUploads);
   $('#upload-list').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-upload-cancel]');
     if (btn) cancelUpload(Number(btn.dataset.uploadCancel));
   });
 
-  // 드래그 앤 드롭
+  // 드래그 앤 드롭 (OS 파일 업로드 + 내부 카드 이동)
   let dragDepth = 0;
   const overlay = $('#drop-overlay');
-  const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
   window.addEventListener('dragenter', (e) => {
-    if (!state.started || !hasFiles(e)) return;
+    if (!state.started || !isFileDragEvent(e) || state.dragPayload) return;
     dragDepth++;
     overlay.classList.remove('hidden');
   });
   window.addEventListener('dragover', (e) => {
-    if (!state.started || !hasFiles(e)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
+    if (!state.started) return;
+    if (isFileDragEvent(e) && !state.dragPayload) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
   });
   window.addEventListener('dragleave', (e) => {
-    if (!state.started) return;
+    if (!state.started || !isFileDragEvent(e)) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) overlay.classList.add('hidden');
   });
   window.addEventListener('drop', (e) => {
-    if (!state.started || !hasFiles(e)) return;
+    if (!state.started || !isFileDragEvent(e) || state.dragPayload) return;
     e.preventDefault();
     dragDepth = 0;
     overlay.classList.add('hidden');
     if (e.dataTransfer.files && e.dataTransfer.files.length) {
-      handleFiles(e.dataTransfer.files);
+      handleFiles(e.dataTransfer.files, state.view === 'media' ? state.currentFolderId : null);
     }
   });
 
-  // 그리드 클릭
+  // 그리드 / 폴더 영역
   bindMediaGrid($('#media-grid'));
   bindMediaGrid($('#comics-grid'));
+  bindFolderArea();
+  $('#new-folder-btn').addEventListener('click', () => createFolder(state.currentFolderId));
+
+  // 커스텀 우클릭 메뉴
+  const contextMenu = $('#context-menu');
+  contextMenu.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-cm-idx]');
+    if (!btn) return;
+    const item = state.contextActions[Number(btn.dataset.cmIdx)];
+    closeContextMenu();
+    if (item && item.action) item.action();
+  });
+  contextMenu.addEventListener('contextmenu', (e) => e.preventDefault());
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('#context-menu')) return;
+    closeContextMenu();
+  });
+  window.addEventListener('scroll', closeContextMenu, true);
+  window.addEventListener('resize', closeContextMenu);
+
+  // 빈 영역 우클릭
+  $('#view-media').addEventListener('contextmenu', (e) => {
+    if (!state.started) return;
+    if (e.target.closest('.card, .folder-card, .crumb, button, input, select, a, #upload-panel, .filters')) return;
+    e.preventDefault();
+    backgroundContextMenu(e.clientX, e.clientY);
+  });
 
   // 더 불러오기
   $('#load-more').addEventListener('click', () => loadMedia(false));
@@ -1556,6 +2123,18 @@ function bindGlobalEvents() {
 
   // 키보드
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const menu = $('#context-menu');
+      if (menu && !menu.classList.contains('hidden')) {
+        closeContextMenu();
+        return;
+      }
+      const picker = $('#picker-root');
+      if (picker && picker.innerHTML) {
+        closeMovePicker();
+        return;
+      }
+    }
     const tag = (e.target && e.target.tagName) || '';
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     if (state.reader) {

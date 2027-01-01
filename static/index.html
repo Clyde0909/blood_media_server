@@ -42,10 +42,19 @@
           <div class="upload-head">
             <strong data-i18n="upload.title">Upload</strong>
             <span class="muted small" data-i18n="upload.subtitle">No size limit · Files stream directly from your browser</span>
+            <button id="upload-clear-finished" class="btn small upload-clear" data-i18n="upload.clearFinished">Erase all finished</button>
             <button id="upload-close" class="icon-btn" title="Close" data-i18n-title="upload.closeTitle">✕</button>
           </div>
           <div id="upload-list" class="upload-list"></div>
         </div>
+
+        <div class="folder-bar">
+          <div id="folder-breadcrumb" class="breadcrumb"></div>
+          <div class="folder-bar-actions">
+            <button id="new-folder-btn" class="btn small" data-i18n="folders.new">New folder</button>
+          </div>
+        </div>
+        <div id="folder-grid" class="folder-grid hidden"></div>
 
         <div class="filters">
           <div id="kind-filters" class="chips"></div>
@@ -103,6 +112,8 @@
   </div>
 
   <div id="modal-root"></div>
+  <div id="picker-root"></div>
+  <div id="context-menu" class="context-menu hidden"></div>
   <div id="reader-root"></div>
   <div id="toast-root" class="toast-root"></div>
   <input type="file" id="file-input" multiple hidden>

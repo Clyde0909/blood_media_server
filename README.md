@@ -4,8 +4,11 @@ A self-hosted media server written in [Blood](https://github.com/anomalyco/blood
 
 - **Instant comic reader** — Reads ZIP/CBZ archives page by page without extracting them (natural sorting, keyboard/swipe navigation, width/screen fit, next-page preloading).
 - **Asynchronous encoding** — Background ffmpeg job queue with editable quality presets (resolution, CRF, audio bitrate). Configure auto-encoding on upload, the default preset, and the number of concurrent encodes.
+- **Folder and file management** — Create folders, nest them, rename/delete folders, move media between folders, and breadcrumb navigation. Deleting a folder recursively removes its contents.
+- **Custom right-click menu** — Right-click a media card, folder card, or empty library area for context actions (open, download, rename, move to folder, upload here, new folder, delete).
+- **Drag and drop** — Drop files from the OS to upload into the current folder or directly onto a folder card/breadcrumb. Drag media cards or folders onto another folder (or breadcrumb) to move them.
 - **Tag management** — Attach/remove tags per file, filter by tag, and search by name.
-- **Web upload/download** — Drag and drop, progress and speed display, and **no size limit**. Files stream from the browser to the server and are written to disk in chunks instead of being buffered in memory.
+- **Web upload/download** — Drag and drop, progress/speed display, unlimited size, and an **Erase all finished** button in the upload panel. Files stream from the browser to the server and are written to disk in chunks instead of being buffered in memory.
 - **Streaming playback** — Play original or encoded files with HTTP Range seeking, and download either variant.
 - **Job management** — Pending/processing/done/failed states with progress, plus cancel, retry, and result deletion. Processing jobs are reset to pending after a server restart.
 - **Optional password authentication** — Set `MEDIA_SERVER_PASSWORD` to require login (cookie or Bearer token).
@@ -84,11 +87,12 @@ server {
 
 ## Usage
 
-1. **Upload** — Click `+ Upload` or drag files into the browser window. Multiple files can be selected (up to two parallel uploads).
-2. **Video** — Uploading a video queues an encoding job with the default preset when auto-encoding is enabled. Click a card to play the original or an encoded variant, queue additional encodes, edit tags, download, or delete.
-3. **Comics** — Click `Read` on a `.zip`/`.cbz` card to open the reader. Use `←`/`→`, `PageUp`/`PageDown`, `Space`, or swipe on mobile to turn pages; `Esc` closes the reader.
-4. **Encoding jobs** — Check progress and cancel, retry, or delete results. Completed outputs can be played and downloaded from the detail view.
-5. **Settings** — Configure auto-encoding, the default preset, concurrent encodes (1–8), preset CRUD, and tags.
+1. **Upload** — Click `+ Upload` or drag files into the browser window. Multiple files can be selected (up to two parallel uploads). Uploads go into the current folder; use `Erase all finished` to remove completed/failed/cancelled entries from the upload panel.
+2. **Folders** — Use `New folder` or right-click the empty media area to create folders. Open a folder by clicking it, navigate with the breadcrumb, right-click for folder actions, or drag folders/media onto a folder or breadcrumb to move them. Dropping OS files onto a folder card uploads into that folder.
+3. **Video** — Uploading a video queues an encoding job with the default preset when auto-encoding is enabled. Click a card to play the original or an encoded variant, queue additional encodes, edit tags, download, or delete.
+4. **Comics** — Click `Read` on a `.zip`/`.cbz` card to open the reader. Use `←`/`→`, `PageUp`/`PageDown`, `Space`, or swipe on mobile to turn pages; `Esc` closes the reader.
+5. **Encoding jobs** — Check progress and cancel, retry, or delete results. Completed outputs can be played and downloaded from the detail view.
+6. **Settings** — Configure auto-encoding, the default preset, concurrent encodes (1–8), preset CRUD, and tags.
 
 The preset `vertical resolution` keeps the source resolution when set to `0`, and otherwise scales the video down to at most that height while preserving aspect ratio (for example `720` → 720p, `480` → 480p). Output is H.264 (`yuv420p`) + AAC in an `.mp4` container with faststart for browser compatibility.
 
@@ -154,9 +158,13 @@ data/
 | `GET` | `/api/health` | Health check (`{"ok": true}`) |
 | `GET` | `/api/auth/status` | Whether a password is required and whether the request is authenticated |
 | `POST` | `/api/login` · `/api/logout` | Login / logout (when a password is configured) |
-| `POST` | `/api/media/upload` | Streaming upload of the raw request body (`X-File-Name: encodeURIComponent(filename)`, no size limit; chunked bodies supported) |
-| `GET` | `/api/media?kind=&tag_id=&q=&limit=&offset=` | List/filter/search media |
+| `POST` | `/api/media/upload` | Streaming upload of the raw request body (`X-File-Name: encodeURIComponent(filename)`, optional `X-Folder-Id: root\|<id>`, no size limit; chunked bodies supported) |
+| `GET` | `/api/media?kind=&tag_id=&q=&folder_id=&limit=&offset=` | List/filter/search media (`folder_id=root` or an id; omit to search all folders) |
 | `GET/PATCH/DELETE` | `/api/media/{id}` | Detail / rename / delete |
+| `POST` | `/api/media/{id}/move` | Move media to a folder (`{"folder_id": <id>\|null}`) |
+| `GET/POST` | `/api/folders` | List all folders (with media/folder counts) / create folder (`{"name": ..., "parent_id": <id>\|null}`) |
+| `PATCH/DELETE` | `/api/folders/{id}` | Rename / recursively delete a folder |
+| `POST` | `/api/folders/{id}/move` | Move a folder (`{"parent_id": <id>\|null}`; cycles rejected) |
 | `GET/HEAD` | `/api/media/{id}/stream/{original\|transcode_id}` | Range-capable streaming |
 | `GET/HEAD` | `/api/media/{id}/download?variant=original\|transcode_id` | Download |
 | `GET` | `/api/comics/{id}` | Comic page list |
