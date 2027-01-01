@@ -495,9 +495,18 @@ fn handle_list_media(req: HttpRequest)
         .Some(v) => if v.len() == 0u64 || v == "root" { .None } else { parse_i64_opt(v) },
         .None => .None,
     }
+    let sort: str = query_param(req.query, "sort") ?? "created"
+    if sort != "name" && sort != "size" && sort != "updated" && sort != "created" && sort != "kind" && sort != "duration" {
+        sort = "created"
+    }
+    let order_raw: Option<str> = query_param(req.query, "order")
+    let desc: bool = match order_raw {
+        .Some(v) => !(v == "asc" || v == "ascending"),
+        .None => !(sort == "name" || sort == "kind"),
+    }
     let limit: i64 = if query_param(req.query, "limit") is .Some(v) { parse_u64_or(v, 60u64).to_i64() } else { 60i64 }
     let offset: i64 = if query_param(req.query, "offset") is .Some(v) { parse_u64_or(v, 0u64).to_i64() } else { 0i64 }
-    let page = list_media(MediaQuery { kind, tag_id, q, folder_id, folder_root, limit, offset })?
+    let page = list_media(MediaQuery { kind, tag_id, q, folder_id, folder_root, sort, desc, limit, offset })?
     let items: Vec<MediaOut> = []
     for i in 0..page.items.len() {
         items.push(media_out_base(page.items[i].clone())?)

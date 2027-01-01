@@ -6,6 +6,7 @@ A self-hosted media server written in [Blood](https://github.com/anomalyco/blood
 - **Asynchronous encoding** — Background ffmpeg job queue with editable quality presets (resolution, CRF, audio bitrate). Configure auto-encoding on upload, the default preset, and the number of concurrent encodes.
 - **Folder and file management** — Create folders, nest them, rename/delete folders, move media between folders, and breadcrumb navigation. Deleting a folder recursively removes its contents.
 - **Multi-selection** — Single-click selects, double-click opens. Use `Ctrl`/`Cmd`+click to toggle, `Shift`+click for a range, or drag a selection box on empty space. Selected media/folders can be moved or deleted together via the selection bar or right-click menu.
+- **Sorting** — Sort media and comic archives by title, size, modified date, date added, type, or duration, with an ascending/descending toggle. The chosen sort is remembered in the browser.
 - **Custom right-click menu** — Right-click a media card, folder card, or empty library area for context actions (open, download, rename, move to folder, upload here, new folder, delete). Right-clicking a multi-selection shows bulk move/delete actions.
 - **Drag and drop** — Drop files from the OS to upload into the current folder or directly onto a folder card/breadcrumb. Drag media cards or folders onto another folder (or breadcrumb) to move them.
 - **Tag management** — Attach/remove tags per file, filter by tag, and search by name.
@@ -160,7 +161,7 @@ data/
 | `GET` | `/api/auth/status` | Whether a password is required and whether the request is authenticated |
 | `POST` | `/api/login` · `/api/logout` | Login / logout (when a password is configured) |
 | `POST` | `/api/media/upload` | Streaming upload of the raw request body (`X-File-Name: encodeURIComponent(filename)`, optional `X-Folder-Id: root\|<id>`, no size limit; chunked bodies supported) |
-| `GET` | `/api/media?kind=&tag_id=&q=&folder_id=&limit=&offset=` | List/filter/search media (`folder_id=root` or an id; omit to search all folders) |
+| `GET` | `/api/media?kind=&tag_id=&q=&folder_id=&sort=&order=&limit=&offset=` | List/filter/search media (`folder_id=root` or an id; omit to search all folders). `sort=created\|updated\|name\|size\|kind\|duration`, `order=asc\|desc` |
 | `GET/PATCH/DELETE` | `/api/media/{id}` | Detail / rename / delete |
 | `POST` | `/api/media/{id}/move` | Move media to a folder (`{"folder_id": <id>\|null}`) |
 | `GET/POST` | `/api/folders` | List all folders (with media/folder counts) / create folder (`{"name": ..., "parent_id": <id>\|null}`) |

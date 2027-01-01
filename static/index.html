@@ -66,6 +66,18 @@
         <div class="filters">
           <div id="kind-filters" class="chips"></div>
           <div id="tag-filters" class="chips"></div>
+          <div class="sort-controls">
+            <span class="sort-label" data-i18n="sort.label">Sort</span>
+            <select class="sort-select" data-sort-select data-i18n-aria-label="sort.label" aria-label="Sort">
+              <option value="created" data-i18n="sort.created">Date added</option>
+        <option value="updated" data-i18n="sort.updated">Modified</option>
+        <option value="name" data-i18n="sort.name">Title</option>
+        <option value="size" data-i18n="sort.size">Size</option>
+        <option value="kind" data-i18n="sort.kind">Type</option>
+        <option value="duration" data-i18n="sort.duration">Duration</option>
+            </select>
+            <button class="btn small sort-order-btn" data-sort-order title="Descending">↓</button>
+          </div>
         </div>
         <div class="list-meta">
           <span id="media-meta"></span>
@@ -85,6 +97,18 @@
         <div class="section-head">
           <h2 data-i18n="comics.title">Comic archive</h2>
           <span class="muted small" data-i18n="comics.subtitle">Read ZIP/CBZ files directly without extracting them</span>
+          <div class="sort-controls">
+            <span class="sort-label" data-i18n="sort.label">Sort</span>
+            <select class="sort-select" data-sort-select data-i18n-aria-label="sort.label" aria-label="Sort">
+              <option value="created" data-i18n="sort.created">Date added</option>
+        <option value="updated" data-i18n="sort.updated">Modified</option>
+        <option value="name" data-i18n="sort.name">Title</option>
+        <option value="size" data-i18n="sort.size">Size</option>
+        <option value="kind" data-i18n="sort.kind">Type</option>
+        <option value="duration" data-i18n="sort.duration">Duration</option>
+            </select>
+            <button class="btn small sort-order-btn" data-sort-order title="Descending">↓</button>
+          </div>
         </div>
         <div id="comics-grid" class="grid"></div>
         <div id="comics-empty" class="empty hidden">

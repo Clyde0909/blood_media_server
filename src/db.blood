@@ -105,6 +105,8 @@ pub struct MediaQuery {
     pub q: Option<str>,
     pub folder_id: Option<i64>,
     pub folder_root: bool,
+    pub sort: str,
+    pub desc: bool,
     pub limit: i64,
     pub offset: i64,
 }
@@ -402,11 +404,19 @@ pub fn list_media(q: MediaQuery) -> MediaPage  needs {  sql.Db  } fails {  sql.E
             params.push(sql.text(pattern))
         }
     }
+    let order_col = "m.created_at"
+    if q.sort == "name" { order_col = "m.name COLLATE NOCASE" }
+    else if q.sort == "size" { order_col = "m.size" }
+    else if q.sort == "updated" { order_col = "m.updated_at" }
+    else if q.sort == "created" { order_col = "m.created_at" }
+    else if q.sort == "kind" { order_col = "m.kind COLLATE NOCASE" }
+    else if q.sort == "duration" { order_col = "m.duration" }
+    let order_dir = if q.desc { "DESC" } else { "ASC" }
     let total: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM media m WHERE 1=1$where_text", params)?
     params.push(sql.int(limit))
     params.push(sql.int(offset))
     let items = sql.query_as<MediaRow>(
-        "SELECT m.id, m.name, m.original_name, m.kind, m.ext, m.mime, m.size, m.rel_path, m.folder_id, m.duration, m.width, m.height, m.created_at, m.updated_at FROM media m WHERE 1=1$where_text ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?",
+        "SELECT m.id, m.name, m.original_name, m.kind, m.ext, m.mime, m.size, m.rel_path, m.folder_id, m.duration, m.width, m.height, m.created_at, m.updated_at FROM media m WHERE 1=1$where_text ORDER BY $order_col $order_dir, m.id DESC LIMIT ? OFFSET ?",
         params,
     )?
     MediaPage { items, total }

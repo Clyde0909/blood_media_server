@@ -93,6 +93,8 @@ const state = {
   selection: new Set(),
   selectionAnchor: null,
   pickerResolve: null,
+  sort: 'created',
+  order: 'desc',
 };
 
 /* ============================================================
@@ -232,10 +234,53 @@ function folderById(id) {
 
 function childFolders(parentId) {
   const pid = parentId ?? null;
-  return state.folders
-    .filter((f) => (f.parent_id ?? null) === pid)
-    .slice()
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  const list = state.folders.filter((f) => (f.parent_id ?? null) === pid);
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  const dir = state.order === 'asc' ? 1 : -1;
+  if (state.sort === 'updated' || state.sort === 'created') {
+    const field = state.sort === 'updated' ? 'updated_at' : 'created_at';
+    return list.slice().sort((a, b) => {
+      const av = a[field] || '';
+      const bv = b[field] || '';
+      if (av === bv) return byName(a, b);
+      return (av < bv ? -1 : 1) * dir;
+    });
+  }
+  return list.slice().sort((a, b) => byName(a, b) * dir);
+}
+
+function loadSortPrefs() {
+  try {
+    const savedSort = localStorage.getItem('media_server_sort');
+    const savedOrder = localStorage.getItem('media_server_sort_order');
+    const allowed = ['created', 'updated', 'name', 'size', 'kind', 'duration'];
+    if (savedSort && allowed.includes(savedSort)) state.sort = savedSort;
+    if (savedOrder === 'asc' || savedOrder === 'desc') state.order = savedOrder;
+  } catch { /* ignore */ }
+}
+
+function saveSortPrefs() {
+  try {
+    localStorage.setItem('media_server_sort', state.sort);
+    localStorage.setItem('media_server_sort_order', state.order);
+  } catch { /* ignore */ }
+}
+
+function updateSortUi() {
+  $$('[data-sort-select]').forEach((sel) => { sel.value = state.sort; });
+  $$('[data-sort-order]').forEach((btn) => {
+    btn.textContent = state.order === 'asc' ? '↑' : '↓';
+    btn.title = t(state.order === 'asc' ? 'sort.asc' : 'sort.desc');
+  });
+}
+
+function setSort(sort, order) {
+  state.sort = sort;
+  state.order = order;
+  saveSortPrefs();
+  updateSortUi();
+  clearSelection();
+  refreshCurrentList();
 }
 
 function folderTrail(id) {
@@ -1141,6 +1186,8 @@ async function loadMedia(reset = true) {
   if (state.q.trim()) params.set('q', state.q.trim());
   if (state.currentFolderId === null) params.set('folder_id', 'root');
   else params.set('folder_id', String(state.currentFolderId));
+  params.set('sort', state.sort);
+  params.set('order', state.order);
   params.set('limit', '60');
   params.set('offset', String(offset));
   try {
@@ -1189,7 +1236,9 @@ function renderMediaView() {
 async function loadComics(reset = true) {
   const seq = ++state.comics.seq;
   const offset = reset ? 0 : state.comics.items.length;
-  const params = new URLSearchParams({ kind: 'comic', limit: '200', offset: String(offset) });
+  const params = new URLSearchParams({
+    kind: 'comic', sort: state.sort, order: state.order, limit: '200', offset: String(offset),
+  });
   if (state.q.trim()) params.set('q', state.q.trim());
   try {
     const data = await api(`/api/media?${params.toString()}`);
@@ -2276,6 +2325,7 @@ function applyLanguage() {
     renderReader();
     showPage(index);
   }
+  updateSortUi();
   updateSelectionUi();
 }
 
@@ -2468,6 +2518,20 @@ function bindGlobalEvents() {
     loadMedia(true);
   });
 
+  // 정렬
+  $$('[data-sort-select]').forEach((sel) => {
+    sel.addEventListener('change', (e) => {
+      const next = e.target.value;
+      const order = (next === 'name' || next === 'kind') ? 'asc' : 'desc';
+      setSort(next, order);
+    });
+  });
+  $$('[data-sort-order]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setSort(state.sort, state.order === 'asc' ? 'desc' : 'asc');
+    });
+  });
+
   // 검색
   let searchTimer = null;
   $('#search').addEventListener('input', (e) => {
@@ -2637,6 +2701,8 @@ function bindGlobalEvents() {
  * ============================================================ */
 document.addEventListener('DOMContentLoaded', () => {
   I18n.apply(document);
+  loadSortPrefs();
+  updateSortUi();
   populateLanguageSelects();
   bindLogin();
   bindGlobalEvents();
